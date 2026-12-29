@@ -1,0 +1,62 @@
+"""H6181 TV Backlight."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+
+from ..identity import product_identity
+from ..product import Declaration, Operations, Reports, Specification, Unit
+from ..status import Read
+from ..vocab import (
+    BLOOM,
+    DYNAMIC_AND_SOFT,
+    SHINY,
+    WHOLE_BASIC_PALETTE,
+    flagged,
+    or_as_tint,
+    send_whole_early,
+    signed,
+    style_by_code,
+    style_by_flag,
+    swatch_as_white,
+    swatch_with_temperature,
+)
+
+identity = product_identity(protocols=("10/1", "10/2"), named=("GBK_",), listed_only=True)
+
+
+def describe(unit: Unit, spec: Specification, via: Operations, read: Reports) -> Iterator[Declaration]:
+    fw, hw, pair = unit.firmware, unit.hardware, unit.protocol
+    type_ten = pair in ("10/1", "10/2")
+    first_board = hw.at_least("1.00.00") and hw.below("2.00.00")
+    white = via.kelvin(2000, 9000)
+
+    yield spec.light(
+        power=via.power,
+        brightness=via.percent if type_ten else via.scaled(20, 254),
+        rgb=swatch_with_temperature(white.kelvin, repeat_tint=True, read=signed, agrees=or_as_tint)
+        if type_ten
+        else swatch_as_white(send_whole_early, white.kelvin, read=flagged, agrees=or_as_tint),
+        white=white,
+        confirm_rgb=Read.COLOUR_MODE,
+        confirm_white=Read.COLOUR_MODE,
+    )
+    if first_board:
+        yield spec.scenes(unit.menu.scenes.only(0, 1, 4, 5, 7, 8, 9), via.select_scene)
+    elif pair == "10/2" or (pair == "10/1" and fw.at_least("1.03.00")):
+        yield spec.scenes(unit.menu.scenes, via.select_or_upload)
+    elif type_ten:
+        yield spec.scenes(unit.menu.scenes.only(0, 1, 4, 5, 7, 8, 9, 10, 16), via.select_scene)
+    if type_ten:
+        palettes = unit.picker_palettes
+        yield spec.music(
+            (*DYNAMIC_AND_SOFT, BLOOM, SHINY) if palettes else DYNAMIC_AND_SOFT,
+            via.music,
+            sensitivity=(0, 99),
+            confirm=None if palettes else read.ack,
+        )
+        yield spec.reports(read.music(style_by_code if palettes else style_by_flag))
+    upload = via.strip_palette_upload if type_ten else via.early_upload_then_start
+    yield spec.design(unit.menu.palettes(WHOLE_BASIC_PALETTE, combined=True), upload)
+
+    yield spec.reports(read.mode)

@@ -1,0 +1,44 @@
+"""H705F Govee Permanent Outdoor Lights 2, 150 ft."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+
+from .. import outdoor_lights
+from ..identity import product_identity
+from ..product import Declaration, Operations, Reports, Specification, Unit
+from ..vocab import StaticColour, on_pages, or_as_tint, send_sections
+from .brightness import BRIGHTNESS_MODE
+from .groups import GROUPS, OWN
+
+identity = product_identity(
+    query="physical_ic_count", protocols=("1/1", "1/2", "2/1"), optional=("wifi_firmware", "wifi_hardware")
+)
+
+
+def describe(unit: Unit, spec: Specification, via: Operations, read: Reports) -> Iterator[Declaration]:
+    colour = StaticColour(send_sections, on_pages, or_as_tint)
+    installation = via.strings(range(1, 10), bulbs=12, nominal=108, physical_limit=224)
+    yield spec.settings(installation)
+    lights = installation.lights
+    fw, hw = unit.wifi_firmware, unit.wifi_hardware
+    groups = unit.protocol in ("1/2", "2/1") and (
+        (fw.at_least("1.02.05") and hw.at_least("1.04.01")) or (fw.at_least("1.01.09") and hw.at_least("1.07.00"))
+    )
+    white = via.kelvin(2700, 6500)
+
+    yield spec.layout(lights=lights)
+    yield spec.light(power=via.power, brightness=via.percent, rgb=colour, white=white)
+    yield spec.sections(lights.groups(4, limit=56, round_up=False), rgb=colour, brightness=via.relative_level)
+    yield spec.settings(via.gradual, via.power_return, BRIGHTNESS_MODE)
+    if groups:
+        yield GROUPS
+        yield OWN
+    yield spec.scenes(unit.menu.scenes, via.select_or_upload)
+    yield spec.music(outdoor_lights.MUSIC, sensitivity=(0, 99))
+    yield spec.sync(via.music_group, max_members=10, same_brightness=True)
+    yield spec.design(unit.menu.palettes(outdoor_lights.PALETTE, combined=True), via.upload_then_start)
+    yield spec.design(unit.menu.paint(lights), via.upload_then_start)
+    yield spec.design(unit.menu.layers(outdoor_lights.LAYERED_PRESETS), via.fixed_workshop_then_start)
+
+    yield spec.reports(read.mode, read.sections(4, minimum_lights=4))

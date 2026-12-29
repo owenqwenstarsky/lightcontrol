@@ -1,0 +1,143 @@
+"""The H66A0's video mode, which takes a picture style, and its own display settings."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import replace
+from enum import IntEnum
+from functools import partial
+from typing import TYPE_CHECKING, Any
+
+from ...protocol.frame import child, schema_root, serialize_frame
+from ...protocol.writers import standard_queries, video_settings
+from ..actions import Action
+from ..own_protocol import OwnProtocol
+from ..video import Captures, PictureSettings, PictureVideo, VideoContract, VideoControl, VideoNumber, observe_picture
+from ..vocab import BlankScreenTimerChoices, SensorSpec
+
+if TYPE_CHECKING:
+    from ..product import Resolved
+
+BLANK_SCREEN_TIMERS = BlankScreenTimerChoices(low_brightness=(*range(10, 60), *range(60, 301, 60)))
+_CONTRAST_POSITIONS = range(1, 5)
+_MODE_TAIL = 10  # zero bytes after the mode's settings
+_SETTING_SIZE = 15  # a display setting's value and its padding
+
+
+class PictureStyle(IntEnum):
+    SOLID = 9
+    VIVID = 8
+    SMOOTH = 10
+    DELICATE = 11
+
+
+def _observe(reply: Any) -> Mapping[str, object]:
+    return {
+        **observe_picture(reply),
+        "picture_style": PictureStyle(reply.picture_style),
+        "capture_raw": int(reply.raw_picture_style),
+    }
+
+
+def _command(opcode: str) -> tuple[Any, Any]:
+    wire = schema_root("h66a0")
+    root = wire.Write()
+    root.header = schema_root("framing").Prefix.command
+    root.body = child(wire.CommandWrite, root)
+    root.body.opcode = wire.CommandOp[opcode]
+    return root, wire
+
+
+def compose(source: int, settings: PictureSettings) -> bytes:
+    root, wire = _command("multi")
+    multi = root.body.body = child(wire.Multi, root.body)
+    multi.sub = schema_root("standard_commands").MultiSub.video
+    video = multi.sub_body = child(wire.FourStyleVideoSelector, multi)
+    video.source = schema_root("selectors").VideoSource(source)
+    video.picture_style = settings.capture
+    video.saturation = settings.saturation
+    video.sound_effects = int(settings.sound_effects)
+    video.softness = settings.softness
+    video.unknown_tail = bytes(_MODE_TAIL)
+    return serialize_frame(root)
+
+
+VIDEO = VideoContract(
+    observe=_observe,
+    fresh=PictureVideo("capture", "picture_style", PictureStyle.VIVID, compose),
+    captures=Captures(
+        tuple((style.name.lower(), style) for style in PictureStyle), "Picture style", "Picture style", partial=True
+    ),
+)
+
+
+def _write_contrast(position: int) -> bytes:
+    root, wire = _command("display_setting")
+    setting = root.body.body = child(wire.DisplaySetting, root.body)
+    setting.setting = schema_root("video_settings").DisplaySettingId.hdr_contrast
+    setting.len = 2
+    contrast = setting.payload = child(wire.HdrContrast, setting)
+    contrast.enabled, contrast.position = 1, position
+    setting.zeros = [0] * (_SETTING_SIZE - setting.len)
+    return serialize_frame(root)
+
+
+CONTRAST = VideoControl(
+    "hdr_contrast",
+    "HDR contrast",
+    (
+        VideoNumber(
+            "hdr_contrast", "HDR contrast", _CONTRAST_POSITIONS[0], _CONTRAST_POSITIONS[0], _CONTRAST_POSITIONS[-1]
+        ),
+    ),
+    _write_contrast,
+    partial=True,
+)
+
+
+def _display_setting(model: Resolved, reply: Any) -> Mapping[Any, object]:
+    setting = getattr(reply.setting, "name", None)
+    if setting == "white_balance_calibrated" and setting in model.reads:
+        return {setting: reply.payload.calibrated == 1}
+    if setting != "hdr_contrast":
+        return {}
+    contrast = reply.payload
+    shown = contrast.enabled and contrast.position in _CONTRAST_POSITIONS
+    return {"hdr_contrast": contrast.position if shown else None}
+
+
+OWN = OwnProtocol(
+    queries={"hdr_contrast": partial(standard_queries.query, "display_setting", setting="hdr_contrast")},
+    replies={"display_setting": _display_setting},
+)
+
+
+def _calibration(calibrated: object) -> str | None:
+    return ("calibrated" if calibrated else "not_calibrated") if isinstance(calibrated, bool) else None
+
+
+OWN_WITH_CALIBRATION = replace(
+    OWN,
+    queries={
+        **OWN.queries,
+        "white_balance_calibrated": partial(
+            standard_queries.query, "display_setting", setting="white_balance_calibrated"
+        ),
+    },
+    sensors={
+        "white_balance_calibrated": SensorSpec(
+            "white_balance_calibrated", ("calibrated", "not_calibrated"), state=_calibration
+        )
+    },
+)
+
+
+def _calibration_finished(report: Any) -> bool:
+    return report.report.name == "detail" and getattr(report.body.kind, "name", None) == "white_balance_complete"
+
+
+CALIBRATE_WHITE_BALANCE = Action(
+    "calibrate_white_balance",
+    partial(video_settings.calibrate, "calibrate_white_balance"),
+    finished=_calibration_finished,
+)

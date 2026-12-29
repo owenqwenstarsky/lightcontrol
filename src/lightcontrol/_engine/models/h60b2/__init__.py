@@ -1,0 +1,40 @@
+"""H60B2 three-head floor lamp."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+
+from ..identity import product_identity
+from ..product import Declaration, Operations, Reports, Specification, Unit
+from ..status import Connection, Read
+from ..vocab import INDIVIDUAL_SWITCHES, StaticColour, every_colour_inline, on_pages, or_as_tint, send_sections
+from .effects import PALETTE
+from .music import MUSIC
+
+identity = product_identity(protocols=("1/1",), hardware_wait_seconds=6)
+connection = Connection(retained_palette=True, optional_reads=(Read.PARTS,))
+
+
+def describe(unit: Unit, spec: Specification, via: Operations, read: Reports) -> Iterator[Declaration]:
+    colour = StaticColour(send_sections, on_pages, or_as_tint)
+    white = via.kelvin(2700, 6500)
+
+    yield spec.light(power=via.power, brightness=via.percent, rgb=colour, white=white)
+    yield spec.parts(bottom=(1,), middle=(2,), top=(3,)).controls(
+        power=via.indexed_switch, rgb=via.fill_sections, white=white, brightness=via.set_section_levels
+    )
+    yield spec.sections(3, rgb=colour, white=white, brightness=via.relative_level)
+    yield spec.settings(via.power_return)
+
+    yield spec.scenes(unit.menu.scenes, via.select_or_upload)
+    yield spec.music(MUSIC, sensitivity=(0, 99))
+    yield spec.sync(via.music_group, max_members=10, same_brightness=True)
+    yield spec.design(unit.menu.palettes(PALETTE), via.upload_then_start)
+
+    yield INDIVIDUAL_SWITCHES
+    yield spec.reports(
+        read.mode,
+        read.external_music,
+        read.music(every_colour_inline),
+        read.sections(3, colour=read.tint),
+    )

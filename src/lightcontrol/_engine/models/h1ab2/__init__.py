@@ -1,0 +1,41 @@
+"""H1AB2 strip light."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+
+from ..identity import product_identity
+from ..product import Declaration, Operations, Reports, Specification, Unit
+from ..status import Connection
+from ..vocab import StaticColour, on_pages, or_as_tint, send_sections
+from .effects import LAYERS, NATIVE, PAINT, PALETTE
+from .music import music
+
+identity = product_identity(query="physical_ic_count", protocols=("1/1", "1/2"))
+connection = Connection(retained_palette=True)
+
+
+def describe(unit: Unit, spec: Specification, via: Operations, read: Reports) -> Iterator[Declaration]:
+    colour = StaticColour(send_sections, on_pages, or_as_tint)
+    lights = read.installed_lights(nominal=50, physical_limit=32767)
+    white = via.kelvin(1000, 10000)
+
+    yield spec.layout(lights=lights)
+    yield spec.light(power=via.power, brightness=via.percent, rgb=colour, white=white)
+    yield spec.sections(lights.groups(1, limit=10), rgb=colour, brightness=via.relative_level)
+    yield spec.settings(via.gradual, via.power_return)
+
+    yield spec.scenes(unit.menu.scenes, via.select_or_upload)
+    yield spec.device_presets(limit=6)
+    yield spec.music(
+        music,
+        via.music,
+        sensitivity=(0, 99),
+    )
+    yield spec.sync(via.music_group, max_members=5, same_brightness=True)
+    yield spec.design(unit.menu.palettes(PALETTE, combined=True), via.upload_then_start)
+    yield spec.design(unit.menu.paint(lights, PAINT), via.upload_then_start)
+    yield spec.design(unit.menu.layers(LAYERS), via.fixed_workshop_then_start)
+    yield spec.design(unit.menu.accumulation(NATIVE), via.upload_then_start("a3", fixed=254))
+
+    yield spec.reports(read.mode, read.sections(4, colour=read.refill))

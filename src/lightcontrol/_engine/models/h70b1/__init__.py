@@ -1,0 +1,40 @@
+"""H70B1 RGBIC Curtain Lights."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+
+from ..identity import product_identity
+from ..product import Declaration, Operations, Reports, Specification, Unit
+from ..vocab import StaticColour, or_as_tint, send_whole_tinted, whole
+from .direction import CURTAIN_DIRECTION
+from .drawing import DRAWING
+from .music import EXTENDED_MUSIC, MUSIC
+from .scenes import SCENES
+
+identity = product_identity(protocols=("1/1", "2/1"))
+
+
+def describe(unit: Unit, spec: Specification, via: Operations, read: Reports) -> Iterator[Declaration]:
+    white = via.kelvin(2000, 9000)
+
+    yield spec.layout(lights=520)
+    yield spec.light(
+        power=via.power,
+        brightness=via.percent,
+        rgb=StaticColour(send_whole_tinted, whole, or_as_tint),
+        white=white,
+    )
+    yield spec.settings(CURTAIN_DIRECTION)
+
+    yield spec.scenes(unit.menu.scenes, SCENES)
+    yield spec.music(
+        EXTENDED_MUSIC if unit.firmware.at_least("1.00.23") else MUSIC,
+        sensitivity=(0, 99),
+    )
+    yield spec.design(
+        unit.menu.drawing(editor=DRAWING),
+        via.upload_then_start("a3"),
+    )
+
+    yield spec.reports(read.mode)

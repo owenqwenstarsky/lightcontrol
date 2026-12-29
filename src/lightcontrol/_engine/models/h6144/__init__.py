@@ -1,0 +1,65 @@
+"""H6144 RGBIC Strip Lights: two 5 m strips with 50 lights and 15 colour sections."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+
+from ..identity import product_identity
+from ..product import Declaration, Operations, Reports, Specification, Unit
+from ..status import Connection, Pacing
+from ..vocab import (
+    MASKED_MUSIC_MODES,
+    STANDARD_MUSIC_MODES,
+    StaticColour,
+    normal_layers,
+    on_pages_unless_early,
+    or_as_tint,
+    send_masked_sections,
+    send_sections,
+)
+from .music import short_energetic_selector, uploaded_effects
+
+identity = product_identity(protocols=("1/1", "1/2", "2/1"), listed_only=True)
+connection = Connection(pacing=Pacing(byte_index_upload_interval=0.12))
+
+
+def describe(unit: Unit, spec: Specification, via: Operations, read: Reports) -> Iterator[Declaration]:
+    fw, hw, pair = unit.firmware, unit.hardware, unit.protocol
+    early = pair in ("1/1", "1/2")
+    levels = (
+        fw.at_least("0.00.01") and ((hw.at_least("0.00.01") and hw.below("1.00.00")) or hw.at_least("2.00.00"))
+    ) or (fw.at_least("1.06.00") and hw.at_least("1.00.01") and hw.below("2.00.00"))
+    layers = levels or fw.at_least("1.04.00") or pair == "1/2"
+    upload = via.early_upload_then_start if early else via.strip_palette_upload
+    white = via.kelvin(2000, 9000)
+    colour = StaticColour(send_sections if levels else send_masked_sections, on_pages_unless_early, or_as_tint)
+    lights = 50
+
+    yield spec.layout(lights=lights)
+    yield spec.light(
+        power=via.power, brightness=via.scaled(20, 254) if unit.first_board else via.percent, rgb=colour, white=white
+    )
+    yield spec.sections(15, rgb=colour, brightness=via.relative_level if levels else None)
+    yield spec.settings(via.gradual)
+    if fw.at_least("1.04.00") or pair == "1/2":
+        yield spec.scenes(unit.menu.scenes, via.select_or_upload if levels else via.layered_scenes(versioned=False))
+    else:
+        yield spec.scenes(unit.menu.scenes.only(0, 1, 4, 5, 7, 8, 9, 10, 15, 16, 21, 22), via.select_scene)
+    uploaded_music = (early and fw.at_least("1.07.00") and unit.first_board) or (
+        pair == "2/1" and fw.at_least("2.04.00") and hw.in_half_open_range("2.01.00", "2.02.00")
+    )
+    inline = MASKED_MUSIC_MODES if early else STANDARD_MUSIC_MODES
+    yield spec.music(
+        (*inline, *uploaded_effects(lights)) if uploaded_music else inline,
+        short_energetic_selector if early else via.music,
+        sensitivity=(0, 99),
+    )
+    yield spec.design(unit.menu.palettes(combined=True), upload)
+    if levels:
+        yield spec.design(unit.menu.paint(lights), via.upload_then_start(default=800))
+    if layers:
+        yield spec.design(unit.menu.layers(normal_layers), via.workshop_then_start)
+    yield spec.reports(
+        read.mode,
+        read.sections(3 if levels else 4, colour=read.tint, colour_only=not levels),
+    )

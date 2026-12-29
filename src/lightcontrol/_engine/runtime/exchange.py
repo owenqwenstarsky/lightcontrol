@@ -1,0 +1,364 @@
+"""Exchange ordered frames and correlate replies on one subscription.
+
+The lamp answers in order and carries no transaction ID.  A request owns the next answer of its kind; an answer that
+arrives after its request stopped waiting is still owed, so it is dropped when it comes and the next request of that
+kind waits for it first.  Only consecutive misses on the same link count towards its retry limit."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+
+from ..models.geometry import Geometry
+from ..models.versions import parse
+from ..models.vocab import (
+    ACK,
+    COUNT_READS,
+    LayeredReply,
+    Read,
+    ReadName,
+)
+from ..protocol.transport import (
+    BULK_PREFIX,
+    BYTE_INDEX_UPLOAD_PREFIX,
+    COMMAND_PREFIX,
+    EARLY_UPLOAD_DELAY,
+    EARLY_UPLOAD_PREFIX,
+    QUERY_PREFIX,
+    WORD_INDEX_UPLOAD_PREFIX,
+    BulkAssembly,
+)
+from . import status
+from .identity import Identity
+from .link import Link
+from .status import Ack, FieldKey, Reply, ReplyKey
+from .trace import Event
+
+MAX_CONSECUTIVE_MISSES = 10
+_UPLOAD_PREFIXES = (
+    BYTE_INDEX_UPLOAD_PREFIX,
+    EARLY_UPLOAD_PREFIX,
+    WORD_INDEX_UPLOAD_PREFIX,
+)
+
+
+def _upload_ack(key: ReplyKey | None) -> bool:
+    return key is not None and key[0] == ACK and key[1] in _UPLOAD_PREFIXES
+
+
+class DeviceCommandError(Exception):
+    """A device operation failed."""
+
+
+class RejectedError(DeviceCommandError):
+    """The device acknowledged a write with a failure status."""
+
+
+class UnansweredError(TimeoutError, DeviceCommandError):
+    """The lamp left too many queries in a row unanswered, so the link was ended."""
+
+
+class CalibrationUncertainError(UnansweredError):
+    """The calibration may have started, but completion was not observed."""
+
+
+@dataclass(frozen=True, slots=True)
+class _Waiter:
+    future: asyncio.Future[Ack | Reply | None]
+    attribution: Event
+    on_ack: Callable[[], None] | None
+
+
+class Exchange:
+    def __init__(self, link: Link, identity: Identity, bulk: BulkAssembly) -> None:
+        self.link = link
+        self.identity = identity
+        self._bulk = bulk
+        self._waiters: dict[ReplyKey, _Waiter] = {}
+        self._owed: dict[ReplyKey, int] = {}
+        self._owed_generation = 0
+        self._settled: dict[ReplyKey, asyncio.Future[None]] = {}
+        self.mutation_attempts = 0
+        self.last_command = 0
+        self._misses = 0
+        self._miss_generation = 0
+
+    def observe(self, event: Ack | Reply) -> bool:
+        """Return whether a current waiter will handle this event."""
+        late = self._pay(event.key)
+        pending = None if late else self._waiters.pop(event.key, None)
+        if pending is not None and pending.future.done():
+            pending = None
+        fields: Event = {"matched": pending is not None, "late": late}
+        if pending is not None:
+            fields.update(pending.attribution)
+        if isinstance(event, Ack):
+            fields.update(prefix=event.key[1], subtype=event.key[2], ok=event.ok, template_ok=event.template_ok)
+        self.link.trace.record_event(self.link.generation, ACK if isinstance(event, Ack) else "reply", **fields)
+        if pending is not None:
+            pending.future.set_result(event)
+            if isinstance(event, Ack) and event.ok and pending.on_ack is not None:
+                pending.on_ack()
+        return pending is not None
+
+    def reset(self) -> None:
+        """The subscription ended: complete every pending wait without a reply; nothing more is owed."""
+        for pending in self._waiters.values():
+            if not pending.future.done():
+                pending.future.set_result(None)
+        self._waiters.clear()
+        self._forgive()
+
+    def _forgive(self) -> None:
+        self._owed.clear()
+        for settled in self._settled.values():
+            if not settled.done():
+                settled.set_result(None)
+        self._settled.clear()
+
+    def _debts(self) -> dict[ReplyKey, int]:
+        """Answers owed on this link; a closed link owes nothing, even when it closed on purpose."""
+        if self._owed and (self._owed_generation != self.link.generation or not self.link.connected):
+            self._forgive()
+        return self._owed
+
+    def _owe(self, key: ReplyKey) -> None:
+        if self.link.connected:
+            debts = self._debts()
+            self._owed_generation = self.link.generation
+            debts[key] = debts.get(key, 0) + 1
+
+    def _retire(self, key: ReplyKey, waiter: asyncio.Future[Ack | Reply | None]) -> None:
+        """Stop waiting; an answer that has not come is still owed."""
+        pending = self._waiters.get(key)
+        if pending is None or pending.future is not waiter:
+            return  # its answer came, or the subscription ended
+        del self._waiters[key]
+        if waiter.cancelled() or not waiter.done():  # a wait that gives up cancels its future
+            self._owe(key)
+
+    def _pay(self, key: ReplyKey) -> bool:
+        if not (debt := self._debts().get(key)):
+            return False
+        if debt > 1:
+            self._owed[key] = debt - 1
+        else:
+            del self._owed[key]
+            if (settled := self._settled.pop(key, None)) is not None and not settled.done():
+                settled.set_result(None)
+        return True
+
+    async def _settle(self, key: ReplyKey, wait: float) -> None:
+        """Wait for owed answers.  A late transfer verdict must never authorise another upload."""
+        if key not in self._debts():
+            return
+        settled = self._settled.get(key)
+        if settled is None:
+            settled = self._settled[key] = asyncio.get_running_loop().create_future()
+        try:
+            async with asyncio.timeout(wait):
+                await asyncio.shield(settled)
+        except TimeoutError:
+            if _upload_ack(key):
+                await self.link.release()
+                raise UnansweredError("the previous upload is still awaiting acknowledgement") from None
+            self.link.trace.record_event(self.link.generation, "owed_answer_lost", count=self._owed.pop(key, 0))
+            if self._settled.get(key) is settled:
+                del self._settled[key]
+
+    @asynccontextmanager
+    async def waiting(self, key: ReplyKey, wait: float) -> AsyncIterator[asyncio.Future[Ack | Reply | None]]:
+        """Wait for the next answer of a kind, owed answers first, while the caller writes what asks for it."""
+        await self._settle(key, wait)
+        waiter = self._register_waiter(key)
+        try:
+            yield waiter
+        finally:
+            self._retire(key, waiter)
+
+    async def wait_for_identity_reply(self, read: ReadName, frame: bytes, interval: float) -> None:
+        key = (read, 0)
+        async with self.waiting(key, interval) as waiter:
+            while not waiter.done() and self.link.connected:
+                await self.link.write(frame)
+                await asyncio.wait((waiter,), timeout=interval)
+                if not waiter.done():
+                    await self.missed_read(read)
+            if not waiter.done() or not isinstance(waiter.result(), Reply):
+                raise UnansweredError(f"disconnected waiting for {read}")
+            self._misses = 0
+
+    async def missed_read(self, read: ReadName) -> None:
+        if self._miss_generation != self.link.generation:
+            self._miss_generation = self.link.generation
+            self._misses = 0
+        self._misses += 1
+        if self._misses > MAX_CONSECUTIVE_MISSES:
+            self._misses = 0
+            await self.link.release()
+            raise UnansweredError(f"no reply to its {read.replace('_', ' ')} query")
+
+    def _register_waiter(
+        self, key: ReplyKey, on_ack: Callable[[], None] | None = None
+    ) -> asyncio.Future[Ack | Reply | None]:
+        waiter = asyncio.get_running_loop().create_future()
+        self._waiters[key] = _Waiter(waiter, self.link.trace.attribution(), on_ack)
+        return waiter
+
+    async def _arm(
+        self,
+        key: ReplyKey | None,
+        on_ack: Callable[[], None] | None,
+        wait: float,
+        before_write: Callable[[], None] | None,
+        geometry: Geometry | None,
+    ) -> asyncio.Future[Ack | Reply | None] | None:
+        if key is not None:
+            await self._settle(key, wait)
+        if geometry is not None and self.identity.current.geometry != geometry:
+            raise UnansweredError("installed geometry changed before write")
+        if before_write is not None:
+            before_write()
+        if key is None:
+            return None
+        waiter = self._register_waiter(key, on_ack)
+        domain, prefix, *detail = key
+        self.link.trace.record(
+            self.link.generation,
+            "waiter_armed",
+            prefix=prefix if domain == ACK else None,
+            subtype=detail[0] if domain == ACK else None,
+        )
+        return waiter
+
+    async def write(self, frame: bytes) -> None:
+        if frame[0] not in (QUERY_PREFIX, BULK_PREFIX):
+            # A backend interrupted during the write may already have transmitted it.
+            self.mutation_attempts += 1
+            if frame[0] not in _UPLOAD_PREFIXES:
+                self.last_command = self.mutation_attempts
+        await self.link.write(frame)
+
+    def _trace_reply(
+        self, event: Ack | Reply | None, waiter: asyncio.Future[Ack | Reply | None] | None, prefix: int, position: int
+    ) -> None:
+        trace, generation = self.link.trace, self.link.generation
+        if event is None and waiter is not None:
+            reset = not waiter.cancelled()
+            trace.failure(
+                generation,
+                "wait_ended",
+                "reset" if reset else "unconfirmed",
+                reason="link_reset" if reset else "timeout",
+                prefix=prefix,
+                position=position,
+            )
+        elif isinstance(event, Ack) and not event.ok:
+            trace.failure(generation, "wait_ended", "rejected", prefix=prefix, position=position)
+
+    def _write_interval(self, prefix: int, previous: int | None, interval: float | None) -> float:
+        if prefix == EARLY_UPLOAD_PREFIX or (previous == EARLY_UPLOAD_PREFIX and prefix == COMMAND_PREFIX):
+            return EARLY_UPLOAD_DELAY
+        if interval is not None:
+            return interval
+        return self.identity.current.pacing.byte_index_upload_interval if previous == BYTE_INDEX_UPLOAD_PREFIX else 0.0
+
+    async def send(
+        self,
+        frames: list[bytes],
+        wait: float,
+        *,
+        ack_each: bool = False,
+        on_ack: Callable[[], None] | None = None,
+        keys: tuple[ReplyKey | None, ...] | None = None,
+        upload_reply: LayeredReply = "status",
+        before_write_interval: float | None = None,
+        activation: bool = False,
+        required: frozenset[FieldKey] = frozenset(),
+        before_write: Callable[[], None] | None = None,
+        geometry: Geometry | None = None,
+    ) -> list[Ack | Reply | None]:
+        """Write frames in order, each waiting up to `wait` seconds for its own reply, registered before the write.
+        Nothing after an upload goes out until the lamp accepts it.  The callbacks belong to the final frame."""
+        events: list[Ack | Reply | None] = []
+        keys = keys if keys is not None else tuple(status.reply_keys(self.identity.current, frames))
+        # The reply key belongs to the trailer, but settle it before sending even the first fragment.
+        for key in keys:
+            if key is not None and _upload_ack(key):
+                await self._settle(key, wait)
+        for index, (frame, key) in enumerate(zip(frames, keys, strict=True)):
+            previous = frames[index - 1][0] if index else None
+            follows_upload = previous in _UPLOAD_PREFIXES and frame[0] == COMMAND_PREFIX
+            if interval := self._write_interval(frame[0], previous, before_write_interval):
+                await asyncio.sleep(interval)
+            if frame[0] not in (QUERY_PREFIX, BULK_PREFIX):
+                self.link.trace.stage(
+                    "upload"
+                    if frame[0] in _UPLOAD_PREFIXES
+                    else "activation"
+                    if activation or follows_upload
+                    else "send"
+                )
+            asking = frame[0] == BULK_PREFIX
+            upload_ack = _upload_ack(key)
+            event = waiter = None
+            try:
+                if asking:
+                    self._bulk.ask(True)  # before settling, so an owed bulk answer is assembled and paid
+                final = index == len(frames) - 1
+                waiter = await self._arm(
+                    key, on_ack if final else None, wait, before_write if final else None, geometry
+                )
+                await self.write(frame)
+                event = await self._wait_for_reply(waiter, wait)
+                if upload_reply == "prefix_status" and upload_ack and isinstance(event, Ack):
+                    event = Ack(event.key, event.template_ok is True)
+                self._trace_reply(event, waiter, frame[0], index)
+                if (
+                    required
+                    and isinstance(event, Reply)
+                    and not required <= (event.fields.keys() | event.identity.keys())
+                ):
+                    self.link.trace.failure(
+                        self.link.generation, "wait_ended", "unconfirmed", reason="incomplete_reply"
+                    )
+                    event = None
+                if answered(event):
+                    self._misses = 0
+            finally:
+                if asking:
+                    self._bulk.ask(False)
+                if key is not None and waiter is not None:
+                    self._retire(key, waiter)
+            events.append(event)
+            if ack_each and key is not None and key[0] == ACK:
+                if isinstance(event, Ack) and not event.ok:
+                    raise RejectedError("the lamp refused the command")
+                if event is None and index < len(frames) - 1:
+                    raise UnansweredError("the lamp did not acknowledge the command")
+            if upload_ack:
+                if event is None:
+                    raise UnansweredError("the lamp did not acknowledge the upload")
+                if isinstance(event, Ack) and not event.ok:
+                    raise RejectedError("the lamp refused the upload")
+        return events
+
+    @staticmethod
+    async def _wait_for_reply(waiter: asyncio.Future[Ack | Reply | None] | None, wait: float) -> Ack | Reply | None:
+        if waiter is None:
+            return None
+        try:
+            async with asyncio.timeout(wait):
+                return await waiter
+        except TimeoutError:
+            return None
+
+
+def answered(event: Ack | Reply | None) -> bool:
+    """An unreadable version cannot establish device identity."""
+    return event is not None and not (
+        isinstance(event, Reply)
+        and any(parse(v) is None for k, v in event.identity.items() if k not in (*COUNT_READS, Read.PROTOCOL_ID))
+    )

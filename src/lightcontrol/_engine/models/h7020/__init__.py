@@ -1,0 +1,37 @@
+"""H7020 outdoor bulb strings."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+
+from ..identity import product_identity
+from ..product import Declaration, Operations, Reports, Specification, Unit
+from ..vocab import STANDARD_MUSIC_MODES, StaticColour, on_pages, or_as_tint, send_sections
+from .effects import LAYERS, PALETTE
+from .power import POWER_MEMORY
+from .status import ON_CONNECT
+
+identity = product_identity(query="configured_strings", protocols=("1/1", "2/1"))
+
+
+def describe(unit: Unit, spec: Specification, via: Operations, read: Reports) -> Iterator[Declaration]:
+    colour = StaticColour(send_sections, on_pages, or_as_tint)
+    installation = via.strings((1, 2), bulbs=15, nominal=15)
+    bulbs = installation.lights
+    yield spec.layout(lights=bulbs)
+    if not unit.listed:
+        yield spec.light(power=via.power, brightness=via.percent)
+        return
+    yield spec.settings(installation)
+    white = via.kelvin(2000, 9000)
+
+    yield spec.light(power=via.power, brightness=via.percent, rgb=colour, white=white)
+    yield spec.sections(bulbs, rgb=colour, brightness=via.relative_level)
+    yield spec.settings(POWER_MEMORY)
+
+    yield spec.scenes(unit.menu.scenes, via.select_or_upload)
+    yield spec.music(STANDARD_MUSIC_MODES, via.music, sensitivity=(0, 99))
+    yield spec.design(unit.menu.palettes(PALETTE, combined=True), via.upload_then_start)
+    yield spec.design(unit.menu.layers(LAYERS, resize=False), via.workshop_then_start)
+
+    yield spec.reports(read.mode, read.sections(3), read.on_connect(*ON_CONNECT))

@@ -1,0 +1,37 @@
+"""H61E5 RGBIC COB Strip Light Pro."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+
+from ..identity import product_identity
+from ..product import Declaration, Operations, Reports, Specification, Unit
+from ..status import Connection
+from ..vocab import StaticColour, normal_layers, on_pages, or_as_tint, send_sections
+from .music import music
+
+identity = product_identity(query="physical_ic_count", protocols=("1/1", "2/1"))
+connection = Connection(retained_palette=True)
+
+
+def describe(unit: Unit, spec: Specification, via: Operations, read: Reports) -> Iterator[Declaration]:
+    colour = StaticColour(send_sections, on_pages, or_as_tint)
+    installation = via.light_count(1, 36, nominal=36)
+    yield spec.settings(installation)
+    lights = installation.lights
+    white = via.kelvin(2700, 6500, direct_rgb=(0, 0, 0))
+
+    yield spec.layout(lights=lights)
+    yield spec.light(power=via.power, brightness=via.percent, rgb=colour, white=white)
+    yield spec.sections(lights.groups(3, limit=12, round_up=True), rgb=colour, brightness=via.relative_level)
+    yield spec.settings(via.gradual, via.power_return)
+
+    yield spec.scenes(unit.menu.scenes, via.select_or_upload)
+    yield spec.device_presets(limit=6)
+    yield spec.music(music, via.music, sensitivity=(0, 99))
+    yield spec.sync(via.music_group, max_members=5, same_brightness=True)
+    yield spec.design(unit.menu.palettes(combined=True), via.upload_then_start)
+    yield spec.design(unit.menu.paint(lights), via.upload_then_start)
+    yield spec.design(unit.menu.layers(normal_layers), via.workshop_then_start)
+
+    yield spec.reports(read.mode, read.sections(4))

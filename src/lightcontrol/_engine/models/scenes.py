@@ -1,0 +1,94 @@
+"""Catalogue scene selection and upload support."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from typing import Any
+
+from ..protocol.transport import Upload
+from ..protocol.writers.effect_bodies import SpeedPage
+from .catalogue import Scene, SceneOperation, SceneType, scenes
+
+RGB_SCENE_OPERATIONS = frozenset({SceneOperation.PLAIN, SceneOperation.PALETTE})
+ORIGINAL_LAYERED_OPERATIONS = RGB_SCENE_OPERATIONS | {SceneOperation.LAYERED_ORIGINAL}
+ALL_LAYERED_OPERATIONS = ORIGINAL_LAYERED_OPERATIONS | {SceneOperation.LAYERED_VERSIONED}
+
+
+@dataclass(frozen=True, kw_only=True)
+class SceneRoute:
+    scene_formats: frozenset[int] = frozenset({0})  # scene formats the lamp accepts for type-2 catalogue scenes
+    uploads: bool = True  # it takes scene uploads, which every other scene needs
+    operations: frozenset[SceneOperation] | None = None
+    native_upload: Callable[[bytes], Upload] | None = None
+    native_speeds: Callable[[bytes, Any], bytes] | None = None  # takes the catalogue's own speed option
+    # The lamp's own upload of a composed scene and its speed option.
+    compose: Callable[[bytes, Sequence[SpeedPage], int | None], Upload] | None = None
+    confirm_start: bool = False  # the lamp must accept the upload before it is asked to start
+
+
+@dataclass(frozen=True)
+class Scenes(SceneRoute):
+    catalogue: str
+    selector_codes: frozenset[int] = frozenset()
+
+    @property
+    def by_name(self) -> Mapping[str, Scene]:
+        return scenes(self.catalogue)
+
+    def by_selector(self, scene: Scene) -> bool:
+        return scene.scene_type is SceneType.PLAIN or scene.code in self.selector_codes
+
+    def accepts_group(self, scene: Scene) -> bool:
+        return (
+            scene.code > 0
+            and self.accepts(scene)
+            and (
+                self.by_selector(scene)
+                or (bool(scene.param) and scene.scene_type in {SceneType.PALETTE, SceneType.LAYERED})
+            )
+        )
+
+    def accepts(self, scene: Scene) -> bool:
+        if not self.uploads:
+            return scene.code in self.selector_codes if self.selector_codes else scene.scene_type is SceneType.PLAIN
+        if self.operations is not None:
+            return scene.operation in self.operations
+        if scene.scene_type is SceneType.PLAIN:
+            return scene.scene_format in {0, 1}
+        if scene.scene_type is SceneType.GRAFFITI:
+            return True
+        return scene.scene_format in (self.scene_formats if scene.scene_type is SceneType.LAYERED else {0})
+
+
+@dataclass(frozen=True, slots=True)
+class SceneMenu:
+    catalogue: str
+    codes: frozenset[int] = frozenset()
+
+    def only(self, *codes: int) -> SceneMenu:
+        return replace(self, codes=frozenset(codes))
+
+
+class SceneRoutes:
+    select_scene = SceneRoute(uploads=False)
+    select_or_upload = SceneRoute(scene_formats=frozenset({0, 1}))
+    select_or_upload_palette = SceneRoute(operations=RGB_SCENE_OPERATIONS)
+
+    @staticmethod
+    def layered_scenes(*, versioned: bool) -> SceneRoute:
+        return SceneRoute(operations=ALL_LAYERED_OPERATIONS if versioned else ORIGINAL_LAYERED_OPERATIONS)
+
+
+def bind_scenes(menu: SceneMenu, route: SceneRoute, *, local: tuple[int, ...] = ()) -> Scenes:
+    return Scenes(
+        menu.catalogue,
+        menu.codes or frozenset(local),
+        scene_formats=route.scene_formats,
+        uploads=route.uploads,
+        operations=route.operations,
+        native_upload=route.native_upload,
+        native_speeds=route.native_speeds,
+        compose=route.compose,
+        confirm_start=route.confirm_start,
+    )

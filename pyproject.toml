@@ -1,0 +1,52 @@
+[project]
+name = "lightcontrol"
+version = "0.1.0"
+description = "Control Govee lights directly over Bluetooth, from Python or a small REST API."
+readme = "README.md"
+requires-python = ">=3.12"
+license-files = ["src/lightcontrol/_engine/LICENSE"]
+dependencies = [
+    "bleak>=1.0",
+    "bleak-retry-connector>=4.0",
+    "cryptography>=42",
+    "kaitaistruct==0.11",
+]
+
+[project.optional-dependencies]
+api = [
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+]
+
+[project.scripts]
+lightcontrol = "lightcontrol.cli:main"
+
+[dependency-groups]
+dev = [
+    "httpx>=0.27",
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.9",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/lightcontrol"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"scripts/beat.py" = "lightcontrol/_beat.py"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+extend-exclude = ["src/lightcontrol/_engine"]
+
+[tool.ruff.lint]
+select = ["B", "E", "F", "I", "UP", "SIM", "RUF"]

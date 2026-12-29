@@ -1,0 +1,49 @@
+"""H7046 Outdoor Chromatic String Lights."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+
+from ..identity import product_identity
+from ..product import Declaration, Operations, Reports, Specification, Unit
+from ..status import Connection, Read
+from ..vocab import StaticColour, on_pages, or_as_tint, send_sections
+from .colour import BULB_COLOURS, three_per_bulb
+from .drawing import DRAWING
+from .effects import PALETTE
+from .grouped import DRAWING_GROUPS, PALETTE_GROUPS
+from .music import MUSIC
+from .native import NATIVE
+
+identity = product_identity(protocols=("1/1", "1/2", "1/3"), versions=(), listed_only=True)
+connection = Connection(bulk_connect=(Read.POWER_ON_BEHAVIOUR, Read.PHYSICAL_IC_COUNT, Read.SEGMENTS))
+
+
+def describe(unit: Unit, spec: Specification, via: Operations, read: Reports) -> Iterator[Declaration]:
+    lights = read.installed_lights(nominal=1100)
+    white = via.kelvin(1000, 10000) if unit.protocol == "1/3" else via.kelvin(2700, 6500)
+
+    colour = StaticColour(send_sections, on_pages, or_as_tint, write_bulbs=three_per_bulb)
+
+    yield spec.layout(lights=lights)
+    yield spec.light(
+        power=via.power,
+        brightness=via.percent,
+        rgb=colour,
+        white=white,
+    )
+    yield spec.sections(
+        lights.groups(55, limit=20, round_up=False), rgb=colour, white=white, brightness=via.relative_level
+    )
+    yield spec.settings(via.power_return)
+
+    yield spec.scenes(unit.menu.scenes, via.select_or_upload)
+    yield spec.music(MUSIC, sensitivity=(0, 99))
+    yield spec.design(unit.menu.palettes(PALETTE), via.upload_then_start)
+    draws = unit.protocol in ("1/2", "1/3")
+    groups = DRAWING_GROUPS if draws else PALETTE_GROUPS
+    yield spec.design(unit.menu.grouped(NATIVE, editor=groups), via.upload_then_start("a4"))
+    if draws:
+        yield spec.design(unit.menu.drawing(editor=DRAWING), via.upload_then_start("a3"))
+    yield BULB_COLOURS
+    yield spec.reports(read.mode, read.sections(1, combined=True, minimum_lights=55))

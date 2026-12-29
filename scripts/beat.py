@@ -1,0 +1,372 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["librosa>=1.0", "numpy>=2", "sounddevice>=0.5", "soundfile>=0.13"]
+# ///
+"""Play a song and pulse a light to its beat: bright on each beat, then dimming until the next.
+
+    uv run scripts/beat.py song.mp3 "#a064ff"
+
+It needs the REST API running (`lightcontrol serve`). Ctrl+C stops early. Either way the light then goes back to how
+it was.
+"""
+
+from __future__ import annotations
+
+import argparse
+import http.client
+import json
+import math
+import signal
+import statistics
+import sys
+import time
+import urllib.parse
+from collections import deque
+from collections.abc import Callable, Sequence
+from itertools import pairwise
+from pathlib import Path
+from typing import Any
+
+# More than three flashes a second can trigger seizures in people with photosensitive epilepsy.
+SAFE_GAP = 1 / 3
+FASTEST_GAP = 0.25  # any closer and the light has no time to dim between flashes
+KEEP_ALIVE = 2.0  # the light disconnects after about three idle seconds, and takes two more to reconnect
+LATE = 0.1  # a flash later than this looks off the beat, so skip it
+DETECTED_LATE = 0.03  # librosa places drum hits about this long after they start
+FIRST_TRIP = 0.12  # seconds a command is expected to take, until some have been timed
+
+type Request = tuple[str, dict[str, Any] | None]  # a path below /lights/{light}, and a body
+
+
+class Problem(Exception):
+    """Something to tell the user, without a traceback."""
+
+
+# Deciding what the light should do
+
+
+def thin(beats: Sequence[float], min_gap: float = SAFE_GAP) -> list[float]:
+    """Leave out beats so that none are closer than `min_gap`. Fast songs pulse on every other beat, say."""
+    if len(beats) < 2:
+        return list(beats)
+    usual = statistics.median(b - a for a, b in pairwise(beats))
+    # The margin keeps small variations from dropping single beats out of a steady rhythm.
+    step = max(1, math.ceil(min_gap * 1.08 / usual))
+    kept: list[float] = []
+    for beat in beats[::step]:
+        if not kept or beat - kept[-1] >= min_gap:
+            kept.append(beat)
+    return kept
+
+
+def fade(since: float, gap: float, bright: int, dim: int) -> int:
+    """The brightness some seconds after a beat, when the next beat comes `gap` seconds after it."""
+    length = min(gap * 0.75, 1.0)
+    left = max(0.0, 1 - since / length)
+    return round(dim + (bright - dim) * left**2)
+
+
+def pulse(
+    beats: Sequence[float],
+    *,
+    bright: int,
+    dim: int,
+    delay: float,
+    min_gap: float = SAFE_GAP,
+    position: Callable[[], float],
+    playing: Callable[[], bool],
+    send: Callable[[int], None],
+    sleep: Callable[[float], None] = time.sleep,
+) -> None:
+    """Send brightnesses while the song plays. `position` is how many seconds of it have been heard."""
+    trips = deque([FIRST_TRIP], maxlen=15)
+    coming = 0  # index of the next beat
+    flashed = -math.inf
+    shown: int | None = None
+    sent = -math.inf
+    warned = False
+    while playing():
+        trip = statistics.median(trips)
+        # The light changes about halfway through a command, the rest being its reply. So think ahead by that much:
+        # `now` is where the song will be when something sent at this moment shows.
+        now = position() + trip / 2 - delay
+        while coming < len(beats) and (beats[coming] < now - LATE or beats[coming] - flashed < min_gap * 0.99):
+            coming += 1
+        wait = beats[coming] - now if coming < len(beats) else math.inf
+        if wait <= trip * 1.25:  # another fade step might make the beat late
+            sleep(max(0.0, wait))
+            level = bright
+            flashed = max(now, beats[coming])
+            coming += 1
+        else:
+            gap = beats[coming] - flashed if coming < len(beats) else math.inf
+            # The last step before a beat goes all the way down, however few steps there was time for.
+            level = dim if wait < trip * 2.6 else fade(now - flashed, gap, bright, dim)
+            if level == shown and position() - sent < KEEP_ALIVE:
+                sleep(0.01)
+                continue
+        started = position()
+        try:
+            send(level)
+        except Problem as err:
+            if not warned:
+                print(f"The light missed a command, still trying: {err}", file=sys.stderr)
+                warned = True
+            shown = None
+            sleep(0.5)
+            continue
+        shown, sent = level, position()
+        trips.append(sent - started)
+
+
+def undo(before: dict[str, Any], *, recolored: bool) -> list[Request]:
+    """The requests that put a light back to an earlier state."""
+    requests: list[Request] = []
+    change = {} if before["brightness"] is None else {"brightness": before["brightness"]}
+    if recolored:
+        if before["mode"] == "pattern":
+            speed = {"speed": before["painting"]["speed"]} if before["painting"] else {}  # layered ones have none
+            requests.append(("/pattern", {"name": before["effect"], **speed}))
+        elif before["mode"] == "painting":
+            requests.append(("/paint", before["painting"]))
+        elif before["mode"] in ("scene", "music", "video"):
+            if before["effect"] is not None:
+                change[before["mode"]] = before["effect"]
+        elif before["color"] is not None:
+            change["color"] = before["color"]
+        elif before["kelvin"] is not None:
+            change["kelvin"] = before["kelvin"]
+        else:
+            # The whole light goes white first, as many lights cannot set the white of a segment.
+            white = next((segment["kelvin"] for segment in before["segments"] if segment["kelvin"] is not None), None)
+            if white is not None:
+                change["kelvin"] = white
+            groups: dict[tuple[str, Any], list[int]] = {}
+            for number, segment in enumerate(before["segments"], start=1):
+                for kind in ("color", "kelvin"):
+                    if segment[kind] is not None and (kind, segment[kind]) != ("kelvin", white):
+                        groups.setdefault((kind, segment[kind]), []).append(number)
+            requests += [("/segments", {"segments": numbers, kind: value}) for (kind, value), numbers in groups.items()]
+    if change:
+        requests.insert(0, ("", change))
+    if before["on"] is False:
+        requests.append(("/off", None))
+    return requests
+
+
+# Talking to the API
+
+
+class Api:
+    def __init__(self, url: str) -> None:
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme != "http" or not parts.hostname:
+            raise Problem(f"{url!r} is not an address like http://127.0.0.1:8000")
+        self._url = url
+        self._http = http.client.HTTPConnection(parts.hostname, parts.port or 80, timeout=60)
+
+    def request(self, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
+        """Reuses one connection, which is quicker. The API closes it when idle, so that is worth a second try."""
+        try:
+            try:
+                return self._request(method, path, body)
+            except (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError):
+                return self._request(method, path, body)
+        except (OSError, http.client.HTTPException) as err:
+            raise Problem(f"no answer from {self._url} ({err}). Is `lightcontrol serve` running?") from err
+
+    def _request(self, method: str, path: str, body: dict[str, Any] | None) -> Any:
+        try:
+            headers = {} if body is None else {"Content-Type": "application/json"}
+            self._http.request(method, path, None if body is None else json.dumps(body), headers)
+            reply = self._http.getresponse()
+            text = reply.read()
+        except BaseException:  # including Ctrl+C, which would leave half a reply in the way of the next request
+            self._http.close()
+            raise
+        try:
+            content = json.loads(text)
+        except ValueError:
+            content = text.decode(errors="replace")
+        if reply.status >= 400:
+            raise Problem(content.get("detail", content) if isinstance(content, dict) else content)
+        return content
+
+
+def only_light(api: Api) -> str:
+    print("Looking for lights...")
+    lights = api.request("GET", "/lights")
+    if not lights:
+        raise Problem("no lights found nearby")
+    if len(lights) > 1:
+        listed = "\n".join(f"  --light {each['name']}" for each in lights)
+        raise Problem(f"there are several lights nearby; add one of these:\n{listed}")
+    return lights[0]["address"]
+
+
+# Sound. The imports are slow, so they wait until the arguments are known to be good.
+
+
+def check_sound() -> None:
+    """Finding the beat takes a while, so learn first whether the song can be played at all."""
+    try:
+        import sounddevice  # noqa: F401
+    except OSError as err:  # on Linux it does not bring PortAudio along
+        raise Problem("playing sound needs PortAudio. On Raspberry Pi OS: sudo apt install libportaudio2") from err
+
+
+def load(path: Path) -> tuple[Any, int]:
+    """The song's samples, as frames by channels, and its sample rate."""
+    import soundfile
+
+    try:
+        samples, rate = soundfile.read(path, dtype="float32", always_2d=True)
+    except (OSError, soundfile.SoundFileError) as err:
+        raise Problem(f"cannot read {path}: {err}") from err
+    if not len(samples):
+        raise Problem(f"{path} has no sound in it")
+    return samples, rate
+
+
+def find_beats(samples: Any, rate: int) -> list[float]:
+    """When each beat falls, in seconds."""
+    import librosa
+
+    mono = librosa.resample(samples.mean(axis=1), orig_sr=rate, target_sr=22050)
+    _tempo, beats = librosa.beat.beat_track(y=mono, sr=22050, units="time")
+    return [max(0.0, float(beat) - DETECTED_LATE) for beat in beats]
+
+
+class Player:
+    """Plays samples and knows which moment is being heard, however long the speakers' buffer is."""
+
+    def __init__(self, samples: Any, rate: int) -> None:
+        import sounddevice
+
+        self._stop = sounddevice.CallbackStop
+        self._samples, self._rate, self._next = samples, rate, 0
+        self._heard: tuple[float, int] | None = None  # a time on the stream's clock, and the frame heard then
+        try:
+            self._stream = sounddevice.OutputStream(
+                samplerate=rate, channels=samples.shape[1], dtype="float32", latency="high", callback=self._fill
+            )
+        except sounddevice.PortAudioError as err:
+            raise Problem(f"cannot play sound: {err}") from err
+
+    def _fill(self, out: Any, frames: int, times: Any, _status: Any) -> None:
+        chunk = self._samples[self._next : self._next + frames]
+        out[: len(chunk)] = chunk
+        out[len(chunk) :] = 0
+        self._heard = (times.outputBufferDacTime, self._next)
+        self._next += frames
+        if len(chunk) < frames:
+            raise self._stop
+
+    def __enter__(self) -> Player:
+        self._stream.start()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self._stream.close()
+
+    def position(self) -> float:
+        if self._heard is None:
+            return 0.0
+        when, frame = self._heard
+        return frame / self._rate + self._stream.time - when
+
+    def playing(self) -> bool:
+        return self._stream.active
+
+
+def percent(text: str) -> int:
+    if not text.isdecimal() or not 1 <= int(text) <= 100:
+        raise argparse.ArgumentTypeError("must be a whole number from 1 to 100")
+    return int(text)
+
+
+def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Play a song and pulse a light to its beat.")
+    parser.add_argument("song", type=Path, help="an MP3, WAV, FLAC or OGG file")
+    parser.add_argument("color", nargs="?", help='such as "#a064ff" or orange; the light keeps its own if left out')
+    parser.add_argument("--light", help="address, Bluetooth name or model; not needed if only one is nearby")
+    parser.add_argument("--bright", type=percent, default=100, help="brightness on the beat (default 100)")
+    parser.add_argument("--dim", type=percent, default=10, help="brightness between beats (default 10)")
+    parser.add_argument(
+        "--delay", type=int, default=0, metavar="MS", help="show the light this much later, or earlier if negative"
+    )
+    parser.add_argument(
+        "--no-flash-limit",
+        action="store_true",
+        help="allow more than three flashes a second, which can trigger seizures in some people",
+    )
+    parser.add_argument("--url", default="http://127.0.0.1:8000", help="where the API is (default %(default)s)")
+    args = parser.parse_args(argv)
+    if args.dim >= args.bright:
+        parser.error("--dim must be lower than --bright")
+    return args
+
+
+def run(args: argparse.Namespace) -> None:
+    if not args.song.is_file():
+        raise Problem(f"there is no file {args.song}")
+    min_gap = SAFE_GAP
+    if args.no_flash_limit:
+        min_gap = FASTEST_GAP
+        print(
+            "WARNING: the flash limit is off. Fast songs may flash more than three times a second, which can trigger\n"
+            "seizures in people with photosensitive epilepsy. Ctrl+C stops.",
+            file=sys.stderr,
+        )
+    check_sound()
+    api = Api(args.url)
+    light = "/lights/" + urllib.parse.quote(args.light or only_light(api), safe="")
+    before = api.request("GET", light)["state"]
+    try:
+        if args.color:
+            api.request("POST", light, {"color": args.color})
+        print("Finding the beat...")
+        samples, rate = load(args.song)
+        beats = thin(find_beats(samples, rate), min_gap)
+        if not beats:
+            raise Problem(f"could not find a beat in {args.song.name}")
+        player = Player(samples, rate)
+        api.request("POST", light, {"brightness": args.dim})  # also reconnects the light, so the first beat is on time
+        print(f"Playing {args.song.name}. Ctrl+C stops.")
+        with player:
+            pulse(
+                beats,
+                bright=args.bright,
+                dim=args.dim,
+                delay=args.delay / 1000,
+                min_gap=min_gap,
+                position=player.position,
+                playing=player.playing,
+                send=lambda level: api.request("POST", light, {"brightness": level}),
+            )
+    finally:
+        for path, body in undo(before, recolored=bool(args.color)):
+            api.request("POST", light + path, body)
+
+
+def terminated(number: int, _frame: object) -> None:
+    """Stop as Ctrl+C does, but only once: another signal must not interrupt putting the light back."""
+    signal.signal(number, signal.SIG_IGN)
+    raise KeyboardInterrupt
+
+
+def main() -> int:
+    signal.signal(signal.SIGTERM, terminated)
+    try:
+        run(arguments())
+    except Problem as err:
+        print(f"beat: {err}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\nStopped.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

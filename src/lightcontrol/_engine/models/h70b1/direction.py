@@ -1,0 +1,15 @@
+"""Which side the curtain's cable enters."""
+
+from __future__ import annotations
+
+from functools import partial
+
+from ...protocol.writers import standard_commands
+from ..product import Setting
+from ..vocab import SelectSpec
+
+CURTAIN_DIRECTION = Setting(
+    "curtain_direction",
+    writer=partial(standard_commands.flag, "curtain_direction"),
+    spec=SelectSpec("curtain_direction", (("right", 0), ("left", 1)), enabled_default=False),
+)

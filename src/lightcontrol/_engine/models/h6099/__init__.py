@@ -1,0 +1,44 @@
+"""H6099 TV Backlight 3 Lite."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+
+from ..identity import product_identity
+from ..product import Declaration, Operations, Reports, Specification, Unit
+from ..vocab import BACKLIGHT_PALETTE, StaticColour, on_pages, or_as_tint, send_sections
+from .music import music
+from .video import VIDEO, WHITE_BALANCE
+
+identity = product_identity(query="physical_ic_count", protocols=("1/1", "2/1"), optional=("wifi_firmware",))
+
+
+def describe(unit: Unit, spec: Specification, via: Operations, read: Reports) -> Iterator[Declaration]:
+    colour = StaticColour(send_sections, on_pages, or_as_tint)
+    white = via.kelvin(2000, 9000)
+    lights = read.installed_lights(nominal=50)
+
+    yield spec.layout(lights=lights)
+    yield spec.light(power=via.power, brightness=via.percent, rgb=colour, white=white)
+    yield spec.sections(14, rgb=colour, white=white, brightness=via.relative_level)
+    yield spec.settings(
+        via.camera_position("top", "bottom"), via.installation_diagram(1, 2, 3, 4), via.gradual, via.power_return_state
+    )
+
+    yield spec.scenes(unit.menu.scenes, via.select_or_upload)
+    yield spec.music(music, via.music, sensitivity=(0, 99))
+    yield spec.video(
+        ("movie", "game"),
+        VIDEO,
+        sound=True,
+        edges=via.edge_levels(preserve_pair=True),
+        white_balance=WHITE_BALANCE,
+        blank_screen=via.blank_screen(10, 120),
+        border=unit.wifi_firmware.at_least("1.00.11"),
+    )
+    yield spec.sync(via.movie_first_group, max_members=7, same_brightness=True)
+    yield spec.design(unit.menu.palettes(BACKLIGHT_PALETTE, combined=True), via.upload_then_start)
+    yield spec.design(unit.menu.paint(lights), via.upload_then_start)
+    yield spec.design(unit.menu.layers, via.workshop_then_start)
+
+    yield spec.reports(read.mode, read.camera_status, read.sections(4), read.video)

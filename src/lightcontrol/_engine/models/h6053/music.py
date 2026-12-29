@@ -1,0 +1,57 @@
+"""Music for the pair of bars."""
+
+from __future__ import annotations
+
+from ...protocol.converters import Rgb
+from ...protocol.frame import child, schema_root, serialize_frame
+from ...protocol.writers import paired_music
+from ...protocol.writers.standard_commands import Cmd
+from ..vocab import (
+    BLUE,
+    GREEN,
+    MUSIC_PALETTE,
+    RED,
+    BarMask,
+    MusicCode,
+    MusicMode,
+    MusicPreset,
+    replace,
+)
+
+_WIRE = schema_root("h6053")
+_EARLY = _WIRE.EarlyMode
+_EARLY_SELECTOR = Cmd.MultiSub.early_music
+
+_TARGETS = {target.name: target for target in BarMask}
+
+_BASE_MODES = (
+    MusicMode("energetic", MusicCode.energetic, colour_targets=_TARGETS),
+    MusicMode("rhythm", MusicCode.rhythm, supports_calm=True, colour_targets=_TARGETS),
+    MusicMode("impact", MusicCode.impact, colour_targets=_TARGETS),
+    MusicMode("spray", MusicCode.spray, colour_targets=_TARGETS),
+)
+
+_EXTENDED_MODES = (
+    *_BASE_MODES,
+    MusicMode("beat", MusicCode.beat_palette, MusicPreset((RED, GREEN, BLUE), {}), palette_range=(2, 8)),
+    MusicMode("torch", MusicCode.torch, MusicPreset(MUSIC_PALETTE, {})),
+    MusicMode("rainbow_ring", MusicCode.shiny_palette, MusicPreset(MUSIC_PALETTE, {}), palette_range=(6, 8)),
+    MusicMode("glitter", MusicCode.glitter_palette, MusicPreset(MUSIC_PALETTE, {})),
+)
+
+
+def music(*, extended: bool, early: bool) -> tuple[MusicMode, ...]:
+    modes = _EXTENDED_MODES if extended else _BASE_MODES
+    if not early:
+        return modes
+    codes = {mode.name: mode for mode in _EARLY}
+    return tuple(replace(mode, code=codes.get(mode.slug, mode.code)) for mode in modes)
+
+
+def early_selector(
+    mode_id: int, sensitivity: int, *, calm: bool = False, colour: Rgb | None = None, mask: int = BarMask.both
+) -> bytes:
+    root = _WIRE.EarlyMusicFrame()
+    root.body = child(_WIRE.MusicWrite, root, _EARLY_SELECTOR)
+    paired_music.fill(root.body, mode_id, sensitivity, calm, colour, mask)
+    return serialize_frame(root)

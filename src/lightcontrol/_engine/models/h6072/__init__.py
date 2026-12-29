@@ -1,0 +1,56 @@
+"""H6072 Floor Lamp."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+
+from ..identity import product_identity
+from ..product import Declaration, Operations, Reports, Specification, Unit
+from ..status import Connection
+from ..vocab import (
+    FLOOR_LAMP_PALETTE,
+    StaticColour,
+    described_music,
+    every_colour_inline,
+    on_pages,
+    or_as_tint,
+    send_sections,
+)
+from .colour import WHITE, static_colour
+from .low_blue_light import OWN as LOW_BLUE_LIGHT
+from .music import MUSIC, extended_music
+
+identity = product_identity(protocols=("1/1", "2/1"))
+connection = Connection(retained_palette=True)
+
+
+def describe(unit: Unit, spec: Specification, via: Operations, read: Reports) -> Iterator[Declaration]:
+    levels = unit.firmware.at_least("1.00.11") and unit.hardware.at_least("1.00.01")
+    extended = (unit.protocol == "1/1" and unit.firmware.at_least("1.03.00")) or (
+        unit.protocol == "2/1" and unit.firmware.at_least("2.02.00")
+    )
+    lights = 66
+
+    yield spec.layout(lights=lights)
+    colour = StaticColour(send_sections if levels else static_colour, on_pages, or_as_tint)
+    yield spec.light(power=via.power, brightness=via.percent, rgb=colour, white=WHITE)
+    yield spec.sections(8, rgb=colour, brightness=via.relative_level if levels else None)
+    yield spec.settings(via.gradual)
+    if unit.firmware.at_least("2.04.07"):
+        yield LOW_BLUE_LIGHT
+    yield spec.scenes(
+        unit.menu.scenes, via.select_or_upload if unit.firmware.at_least("1.01.00") else via.select_or_upload_palette
+    )
+    yield spec.music(extended_music if extended else MUSIC, via.rhythm_flag, sensitivity=(0, 99))
+    yield spec.sync(via.music_group, max_members=5, same_brightness=True)
+    yield spec.design(unit.menu.palettes(FLOOR_LAMP_PALETTE, combined=True), via.upload_then_start)
+    if levels:
+        yield spec.design(unit.menu.paint(lights), via.upload_then_start)
+    yield spec.design(unit.menu.layers, via.upload_then_scene(default=402))
+
+    yield spec.reports(
+        read.mode,
+        read.external_music,
+        read.music(described_music if extended else every_colour_inline),
+        read.sections(3, colour=read.tint, colour_only=not levels),
+    )

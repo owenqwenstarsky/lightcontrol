@@ -1,0 +1,116 @@
+"""H6199 DreamView T1."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+
+from ..identity import product_identity
+from ..product import Declaration, Operations, Reports, Specification, Unit
+from ..status import Connection, Read
+from ..vocab import STANDARD_MUSIC_MODES, StaticColour, on_pages, or_as_tint, send_sections
+from .colour import original_colour
+from .music import ORIGINAL, early_selector, modern_reply, original_reply
+from .settings import GRADIENT, STRIP_DIRECTION
+from .video import video, white_balance
+
+identity = product_identity(protocols=("1/1", "2/1", "3/1", "4/1"), optional=("wifi_firmware", "wifi_hardware"))
+connection = Connection(optional_reads=(Read.BRIGHTNESS, Read.COLOUR_MODE, Read.SEGMENTS, Read.GRADUAL))
+
+
+def describe(unit: Unit, spec: Specification, via: Operations, read: Reports) -> Iterator[Declaration]:
+    if not unit.listed:
+        yield spec.light(power=via.power)
+        return
+    original = unit.protocol == "1/1"
+    fw, hw = unit.firmware, unit.hardware
+    expanded = (
+        unit.protocol in ("3/1", "4/1")
+        or (fw.at_least("1.06.01") and hw.at_least("1.00.00") and hw.below("2.00.00"))
+        or (
+            fw.at_least("1.07.02")
+            and hw.at_least("3.00.00")
+            and hw.below("4.00.00")
+            and (hw.below("3.04.00") or hw.at_least("3.05.00"))
+        )
+    )
+    white = via.kelvin(2000, 9000)
+    colour = StaticColour(original_colour if original else send_sections, on_pages, or_as_tint)
+
+    yield spec.light(
+        power=via.power,
+        brightness=via.scaled(20, 254) if original else via.percent,
+        rgb=colour,
+        white=white,
+    )
+    yield spec.sections(
+        15,
+        rgb=colour,
+        brightness=None if original else via.relative_level,
+    )
+    yield spec.settings(via.camera_position("top", "bottom"), GRADIENT, STRIP_DIRECTION)
+    if expanded:
+        yield spec.scenes(unit.menu.scenes, via.select_or_upload)
+    else:
+        yield spec.scenes(unit.menu.scenes.only(0, 1, 4, 5, 7, 8, 9, 10, 15, 16, 21, 22), via.select_scene)
+    yield spec.music(
+        ORIGINAL if original else STANDARD_MUSIC_MODES,
+        early_selector if original else via.music,
+        sensitivity=(0, 99),
+    )
+    yield from _describe_video(unit, spec, via, read, original, expanded)
+    one_brightness = fw.at_least("1.09.00") and hw.at_least("3.02.01")
+    yield spec.sync(via.separate_group, max_members=5, same_brightness=one_brightness)
+    yield spec.design(
+        unit.menu.palettes(combined=True, video_only=True),
+        via.early_upload_then_start if original else via.upload_then_start,
+    )
+    if expanded:
+        yield spec.design(unit.menu.layers, via.workshop_then_start)
+    yield spec.reports(
+        read.mode,
+        read.camera_status,
+        read.sections(4, colour=read.tint, colour_only=original),
+        read.video,
+        read.music(original_reply if original else modern_reply),
+    )
+
+
+def _describe_video(
+    unit: Unit, spec: Specification, via: Operations, read: Reports, original: bool, expanded: bool
+) -> Iterator[Declaration]:
+    fw, hw = unit.firmware, unit.hardware
+    wifi, board = unit.wifi_firmware, unit.wifi_hardware
+    edges = (
+        fw.at_least("1.10.02")
+        and hw.one_of("3.02.01", "3.02.10")
+        and wifi.at_least("1.00.30")
+        and board.one_of("1.03.00")
+    )
+    inline = (
+        original
+        and fw.at_least("1.07.01")
+        and hw.at_least("1.00.01")
+        and wifi.at_least("1.00.28")
+        and board.at_least("1.00.01")
+    )
+    whole = (
+        not edges
+        and fw.at_least("1.09.11")
+        and hw.at_least("3.02.01")
+        and (
+            (wifi.at_least("1.00.28") and board.at_least("1.00.01") and board.below("1.01.00"))
+            or (wifi.at_least("1.00.29") and board.at_least("1.03.00"))
+        )
+    )
+    balance = (
+        fw.at_least("1.08.11") and hw.at_least("3.02.01") and wifi.at_least("1.00.23") and board.at_least("1.03.00")
+    )
+    yield spec.video(
+        ("movie", "game"),
+        video(offers_brightness=inline),
+        sound=expanded,
+        edges=via.edge_levels(preserve_pair=True) if edges else None,
+        brightness=whole,
+        white_balance=white_balance(adjustable=balance and not original),
+        blank_screen=via.blank_screen(10, 120) if edges else None,
+    )

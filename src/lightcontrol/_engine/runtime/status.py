@@ -1,0 +1,579 @@
+"""Decode notifications with the model's own schema into normalised fields, and key replies to writes."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field, replace
+from typing import Any
+
+from kaitaistruct import KaitaiStructError
+
+from ..models.dreamview import GroupCommands
+from ..models.music_replies import InlineMusicObservation
+from ..models.part_status import packed_switches
+from ..models.product import Resolved
+from ..models.static_colour import StaticColour
+from ..models.static_colour import rgb as _rgb
+from ..models.vocab import (
+    ACK,
+    BlankScreenPolicy,
+    Geometry,
+    Read,
+    SectionLayout,
+    Start,
+    part_mask_bits,
+)
+from ..protocol.frame import parse, schema_root
+from ..protocol.transport import (
+    BULK_PREFIX,
+    BYTE_INDEX_UPLOAD_PREFIX,
+    EARLY_UPLOAD_COMMAND,
+    EARLY_UPLOAD_PREFIX,
+    FRAME_SIZE,
+    QUERY_PREFIX,
+    REPORT_PREFIX,
+    WORD_INDEX_UPLOAD_PREFIX,
+    BulkAssembly,
+    early_uploads,
+    uploads,
+    word_indexed_uploads,
+    xor_checksum,
+)
+from ..protocol.writers import video_settings
+from .unexpected import MODE_REPLY, explain, without_mode_record
+
+# A named observation, optionally indexed by segment, part, zone or member.
+type FieldKey = str | tuple[str, int]
+type AckKey = tuple[str, int, int] | tuple[str, int, int, int]
+type ReplyKey = tuple[str, int | str] | AckKey
+REPORT = "report"  # the first part of a ReplyKey for what the lamp sends unasked
+SCENE_ASSIGNMENTS = "scene_assignments"
+BlankScreenDetection = video_settings.Video.BlankScreenDetection
+# A mode the lamp named that its model cannot read: a mode like any other, so it replaces what was asked before.
+UNKNOWN_MODE: tuple[str, None] = ("unknown", None)
+COLOUR_FALLBACK = "colour_fallback"
+_VERSION_TRIM = "".join(map(chr, range(0x21)))
+
+
+@dataclass(frozen=True)
+class Ack:
+    key: AckKey
+    ok: bool
+    template_ok: bool | None = None
+
+
+@dataclass(frozen=True)
+class Reply:
+    key: ReplyKey
+    fields: Mapping[FieldKey, object] = field(default_factory=dict)
+    identity: Mapping[str, str] = field(default_factory=dict)  # keyed by the identity read
+    inline_music: InlineMusicObservation | None = None  # observation detail, never a confirmation field
+    display_only: Mapping[FieldKey, object] = field(default_factory=dict)
+    read_sections: int | None = None
+
+
+def decode(
+    model: Resolved,
+    frame: bytes,
+    bulk: BulkAssembly | None = None,
+    *,
+    factory_geometry: Callable[[], Geometry] | None = None,
+    read_sections: int | None = None,
+) -> Ack | Reply | None:
+    """None for anything the model's notify type does not accept, except that an unreadable mode reply still answers
+    with an unknown mode."""
+    if len(frame) != FRAME_SIZE or xor_checksum(frame[:-1]) != frame[-1]:
+        if bulk is not None and frame and frame[0] == BULK_PREFIX:
+            bulk.reset()
+        return None
+    try:
+        count = model.segments if read_sections is None else read_sections
+        notify = parse(schema_root(model.schema).Notify, frame, count, model.status.segment_group_size)
+    except (KaitaiStructError, EOFError, TypeError, UnicodeDecodeError, ValueError):
+        if bulk is not None and frame[0] == BULK_PREFIX:
+            bulk.reset()
+        # Reportable: the model has this mode reply but cannot read what it says.
+        found = explain(model, frame) if frame.startswith(MODE_REPLY) else None
+        return _unknown_mode() if found is not None and found.reportable else None
+    if notify.header == BULK_PREFIX:
+        return _decode_bulk(model, notify.body, bulk, factory_geometry)
+    body = notify.body
+    if notify.header == REPORT_PREFIX:
+        key = (REPORT, int(body.report))
+        report = getattr(body.report, "name", None)
+        if report in ("physical_ic_count", "installed_light_count"):
+            if not model.status.reports_light_count:
+                return None
+            geometry = factory_geometry() if factory_geometry is not None else model.geometry
+            return _installed_lights(geometry, body.body.count, key)
+        if done := next((each.name for each in model.actions if each.finished and each.finished(body)), None):
+            return Reply((REPORT, done))
+        return Reply(key, _report(model, body) | _own_fields(model, report, body.body))
+    if notify.header != QUERY_PREFIX:
+        return Ack(
+            _ack_key(model, notify.header, body.opcode, getattr(body, "module_setting", None)),
+            bool(body.is_success),
+            getattr(body, "template_success", None),
+        )
+    reply = _decode_query(model, body, factory_geometry)
+    if reply and (own := _own_fields(model, body.domain.name, body.body)):
+        return replace(reply, fields={**reply.fields, **own})
+    return reply
+
+
+def _decode_bulk(
+    model: Resolved, body: Any, bulk: BulkAssembly | None, factory_geometry: Callable[[], Geometry] | None
+) -> Reply | None:
+    try:
+        first = body.body if body.index == 0 else None
+        data = (bulk if bulk is not None else BulkAssembly()).accept(
+            body.index,
+            first.payload if first is not None else body.body,
+            first.frame_count if first is not None else 0,
+            first.final_size if first is not None else 0,
+        )
+        if data is None:
+            return None
+        if model.device_presets and model.device_presets.combined:
+            return Reply((Read.LAMP_PRESETS.value, 0), {Read.LAMP_PRESETS.value: data})
+        if model.appearance:
+            return Reply((Read.BULK_STATUS.value, 0), dict(model.appearance.observe(data).items()))
+        if not (model.status.bulk or model.status.bulk_connect):
+            return None
+        payload_type = schema_root(model.schema).BulkPayload
+        try:
+            payload = parse(payload_type, data, model.segments, model.status.segment_group_size)
+        except (KaitaiStructError, EOFError, TypeError, UnicodeDecodeError, ValueError):
+            # Only an unreadable mode record may be set aside: every other record must still parse.
+            if (rest := without_mode_record(data)) is None:
+                raise
+            payload = parse(payload_type, rest, model.segments, model.status.segment_group_size)
+            reply = _bulk_reply(model, payload, factory_geometry)
+            return replace(reply, fields={**reply.fields, "mode": UNKNOWN_MODE})
+        return _bulk_reply(model, payload, factory_geometry)
+    except (KaitaiStructError, EOFError, TypeError, UnicodeDecodeError, ValueError):
+        return None
+
+
+def is_static_mode(mode: object) -> bool:
+    """Only a classified static mode establishes that the current appearance is static."""
+    return isinstance(mode, tuple) and mode[0] == "static"
+
+
+def _unknown_mode() -> Reply:
+    return Reply((Read.COLOUR_MODE.value, 0), {"mode": UNKNOWN_MODE})
+
+
+def _installed_lights(geometry: Geometry, count: int, key: ReplyKey) -> Reply | None:
+    sections = geometry.sections
+    most = (
+        sections.max_lights or geometry.lights or sections.max_sections * sections.per_section
+        if isinstance(sections, SectionLayout)
+        else geometry.lights
+    )
+    reported = count
+    limit = geometry.physical_limit or most
+    if key[0] != REPORT:  # setup waits for an answer it asked for, so an odd one is made usable
+        if count < 1:
+            count = geometry.lights or 0
+        elif limit is not None and count > limit and most is not None:
+            count = most
+    if count < 1 or (limit is not None and count > limit):
+        return None
+    domain = Read.PHYSICAL_IC_COUNT.value
+    # Observed stays what the lamp said, so an adjusted count never confirms a calibration.
+    counts: dict[FieldKey, object] = {domain: reported}
+    if (strings := geometry.configured_strings) is not None:
+        complete = count // strings.per_string
+        counts[Read.CONFIGURED_STRINGS.value] = complete if complete in strings.counts else None
+    return Reply(key, counts, identity={domain: str(count)})
+
+
+def _decode_query(model: Resolved, body: Any, factory_geometry: Callable[[], Geometry] | None) -> Reply | None:
+    domain, data = body.domain.name, body.body
+    match domain:
+        case Read.POWER:
+            return Reply((domain, 0), {"power": data.is_on == 1})
+        case Read.BRIGHTNESS:
+            return Reply((domain, 0), {"brightness": model.status.brightness_reply(data.percent)})
+        case Read.COLOUR_MODE:
+            return _colour_mode_reply(model, data)
+        case Read.PROTOCOL_ID:
+            return Reply((domain, 0), identity={domain: f"{data.protocol_type}/{data.protocol_code}"})
+        case _ if (switches := model.status.part_status.replies.get(domain, _no_switches)(model, data)) is not None:
+            return Reply((Read.PARTS.value, 0), dict(switches))
+        case Read.FIRMWARE | Read.HARDWARE | Read.WIFI_FIRMWARE | Read.WIFI_HARDWARE:
+            if (payload := getattr(data, "version_bytes", None)) is not None:
+                text = _version_text(payload)
+                return Reply((domain, 0), identity={domain: text} if text else {})
+            if (reported := getattr(data, "text_bytes", None)) is not None:
+                return Reply((domain, 0), identity={domain: _version_text(reported)})
+            return Reply((domain, int(data.selector)))
+        case Read.PHYSICAL_IC_COUNT:
+            geometry = factory_geometry() if factory_geometry is not None else model.geometry
+            reply = _installed_lights(geometry, data.count, (domain, 0))
+            if reply and (sections := model.product.connection.sections_to_read):
+                return replace(reply, read_sections=sections.reported(data))
+            return reply
+        case Read.CONFIGURED_STRINGS if (layout := model.geometry.configured_strings) is not None:
+            if data.count not in layout.counts:
+                return None
+            return Reply((domain, 0), {domain: data.count}, identity={domain: str(data.count)})
+        case Read.SEGMENTS if Read.SEGMENTS in model.reads:
+            return Reply((domain, data.group), _segment_fields(model, data))
+        case Read.PARTS if model.status.part_mask_reply:
+            return _parts_reply(model, data.mask, display_only=data.mask != data.wire_mask)
+        case "colour_segments" if Read.SEGMENTS in model.reads:
+            colours = enumerate(data.colours, _first(data.group_size, data.group))
+            return Reply((domain, data.group), {("colour", n): _rgb(colour) for n, colour in colours})
+        case Read.GRADUAL | "gradual_early":
+            return Reply((domain, 0), {Read.GRADUAL.value: int(data.value == 1)})
+        case Read.CURRENT_LIMIT if Read.CURRENT_LIMIT in model.reads:
+            return Reply((domain, 0), {domain: int(data.value == 1)})
+        case Read.POWER_ON_BEHAVIOUR if Read.POWER_ON_BEHAVIOUR in model.reads:
+            return Reply((domain, 0), {domain: int(data.state)})
+        case Read.LAMP_PRESETS:
+            return Reply((domain, int(data.group)), {domain: data})
+        case "preset_count":
+            return Reply((domain, 0), {Read.LAMP_PRESETS.value: data})
+        case "preset_colours" | "preset_scenes":
+            return Reply((domain, int(data.group)), {Read.LAMP_PRESETS.value: data})
+        case Read.CAMERA_STATUS:
+            return Reply((domain, 0), {domain: getattr(data.status, "name", CAMERA_UNKNOWN)})
+        case "display_setting":
+            return Reply((domain, int(data.setting)), _display_setting(model, data))
+        case "dreamview_module":
+            key = (domain, int(data.setting))
+            commands = model.dreamview.commands if model.dreamview else None
+            if commands and (reading := commands.readings.get(getattr(data.setting, "name", ""))):
+                return Reply(key, _dreamview_fields(commands, reading, data.body))
+            return Reply(key)
+        case _ if domain.startswith(Read.DREAMVIEW) and model.dreamview:
+            return Reply((domain, 0), _dreamview_fields(model.dreamview.commands, domain, data))
+        case Read.RELATIVE_BRIGHTNESS if model.video is not None:
+            edge_fields: dict[FieldKey, object] = {domain: tuple(data.edges[: len(model.video.zones)])}
+            if model.video.preserve_edge_pair:
+                edge_fields["retained_edge_pair"] = data.retained_edge_pair
+                edge_fields["edge_count"] = getattr(data, "num_edges", len(data.edges))
+            return Reply((domain, 0), edge_fields)
+        case _ if domain in model.setting_reads and hasattr(data, "value"):
+            return Reply((domain, 0), {domain: data.value})
+    return Reply((domain, 0))
+
+
+def _version_text(reported: bytes) -> str:
+    """Text up to the first zero byte; the reference never reads past it."""
+    return reported.partition(b"\0")[0].decode("utf-8", errors="replace").strip(_VERSION_TRIM)
+
+
+def _segment_fields(model: Resolved, data: Any) -> dict[FieldKey, object]:
+    fields: dict[FieldKey, object] = {}
+    for n, record in enumerate(data.segments, _first(model.status.page_size, data.group)):
+        fields["level", n], fields["colour", n] = record.brightness, _rgb(record.colour)
+    return fields
+
+
+def _parts_reply(model: Resolved, mask: int, *, display_only: bool) -> Reply:
+    try:
+        allowed = part_mask_bits(model.parts)
+    except ValueError:
+        return Reply(("parts", 0))
+    fields: dict[FieldKey, object] = (
+        {("part", part.enable): bool(mask & (1 << part.enable)) for part in model.parts} if not mask & ~allowed else {}
+    )
+    if display_only:
+        return Reply(("parts", 0), display_only=fields)
+    return Reply(("parts", 0), fields)
+
+
+def _no_switches(_model: Resolved, _data: Any) -> None:
+    return None
+
+
+def _own_fields(model: Resolved, name: str | None, body: Any) -> dict[FieldKey, object]:
+    """What the lamp itself reads from a reply."""
+    own = model.own.replies.get(name) if name else None
+    return dict(own(model, body)) if own else {}
+
+
+def _report(model: Resolved, body: Any) -> dict[FieldKey, object]:
+    report = getattr(body.report, "name", None)
+    if report == "detail" and hasattr(body.body, "switches") and not hasattr(body.body, "is_on"):
+        return dict(packed_switches(model, body.body.switches))
+    if report == "detail" and model.status.part_status.replies and hasattr(body.body, "is_on"):
+        return dict(packed_switches(model, body.body))
+    if report == Read.BRIGHTNESS:
+        return {"brightness": model.status.brightness_reply(body.body.value)}
+    if report == "detail" and getattr(body.body.kind, "name", None) == "light_status":
+        status = body.body.body
+        if hasattr(status, "part_0"):
+            return dict(packed_switches(model, status))
+        parts = getattr(status, "parts", ())
+        fields: dict[FieldKey, object] = {"power": bool(status.is_on)}
+        fields.update((("part", p.enable), bool(parts[p.enable].enabled)) for p in model.parts if p.enable < len(parts))
+        return fields
+    if report == "members" and model.dreamview:
+        return {"dreamview_members": tuple(body.body.connected)}
+    if report == Read.DREAMVIEW and model.dreamview and getattr(body.body.kind, "name", None) == "switch":
+        return {"dreamview": model.dreamview.commands.is_on(body.body.is_on)}
+    return {}
+
+
+def _dreamview_fields(commands: GroupCommands, domain: str, data: Any) -> dict[FieldKey, object]:
+    """Map direct queries and module settings to the same DreamView reads."""
+    match domain:
+        case Read.DREAMVIEW | Read.DREAMVIEW_SAME_BRIGHTNESS:
+            return {domain: commands.is_on(data.value)}
+        case Read.DREAMVIEW_SATURATION:
+            return {domain: data.value}
+        case Read.DREAMVIEW_SAMPLE:
+            return {domain: (_name(data.area), _name(data.content))}
+        case Read.DREAMVIEW_SOUND:
+            return {domain: (commands.is_on(data.is_on), data.softness)}
+        case Read.DREAMVIEW_MEMBERS:
+            return {domain: tuple(data.connected)}
+        case Read.DREAMVIEW_BRIGHTNESS:
+            return {domain: tuple(data.level)}
+    return {}
+
+
+def _name(value: Any) -> object:
+    """An enum member's name; a value the schema does not name stays a number."""
+    return getattr(value, "name", int(value))
+
+
+def _first(width: int, group: int) -> int:
+    """The 1-based segment a page starts with."""
+    return (group - 1) * width + 1
+
+
+CAMERA_UNKNOWN = "unknown"
+_MODE_NAMES = {
+    "legacy_static": "static",
+    "early_static": "static",
+    "big_endian_static": "static",
+    "whole_static": "static",
+    "single_music": "music",
+    "early_music": "music",
+    "styled_music": "music",
+    "masked_music": "music",
+    "rhythm_flag_music": "music",
+}
+
+
+def _mode(model: Resolved, mode: Any, body: Any) -> tuple[str, int | None]:
+    # A number the shared list does not name, or one it names but this lamp's schema does not describe.
+    if (name := getattr(mode, "name", None)) is None or isinstance(body, bytes):
+        return UNKNOWN_MODE
+    fields = {
+        "static": "kelvin",
+        Start.SCENE: "scene_id",
+        Start.DIY: "code",
+        "music": "mode_id",
+        "video": "source",
+    }
+    normalised = _MODE_NAMES.get(name, name)
+    if name == "music_indicator":
+        return "music", None
+    value = fields.get(normalised)
+    raw = getattr(body, value, None) if value else None  # a record may stop before it
+    return normalised, None if raw is None else int(getattr(raw, "value", raw))
+
+
+def _colour_mode_reply(model: Resolved, data: Any) -> Reply:
+    if getattr(data, "selector", data.mode) in model.status.unused_modes:
+        return _unknown_mode()
+    mode, body = data.mode, data.mode_body
+    if _names(mode, body, "music"):
+        music = model.status.read_music(data)
+        return Reply(
+            (Read.COLOUR_MODE.value, 0), {"mode": ("music", music.mode), **music.fields}, inline_music=music.detail
+        )
+    if getattr(mode, "name", None) == Read.SCENE_GROUPS:
+        if isinstance(body, bytes):
+            return _unknown_mode()
+        return Reply(
+            (Read.COLOUR_MODE.value, 0),
+            {"mode": (Read.SCENE_GROUPS.value, body.composite_id), SCENE_ASSIGNMENTS: tuple(body.codes)},
+        )
+    if model.static_colour and _names(mode, body, "static"):
+        try:
+            reply = _static_reply(model.static_colour, data)
+        except (KaitaiStructError, EOFError):
+            return _unknown_mode()
+        if hasattr(body, "gradual") and Read.GRADUAL in model.reads:
+            return replace(reply, fields={**reply.fields, Read.GRADUAL.value: int(body.gradual == 1)})
+        return reply
+    reported = _mode(model, mode, body)
+    fields: dict[FieldKey, object] = {"mode": reported, **_video_settings(model, data)}
+    if hasattr(body, "gradual") and Read.GRADUAL in model.reads:
+        fields[Read.GRADUAL.value] = int(body.gradual == 1)
+    return Reply((Read.COLOUR_MODE.value, 0), fields)
+
+
+def _names(mode: Any, body: Any, kind: str) -> bool:
+    name = getattr(mode, "name", None)
+    return not isinstance(body, bytes) and _MODE_NAMES.get(str(name), name) == kind
+
+
+def _static_reply(colour: StaticColour, data: Any) -> Reply:
+    """What the lamp says its steady-colour reply means."""
+    key = (Read.COLOUR_MODE.value, 0)
+    found = colour.read(data)
+    if found.shown_only:
+        return Reply(key, {"mode": UNKNOWN_MODE}, display_only=found.fields)
+    fields = {"mode": ("static" if found.confirms_mode else COLOUR_FALLBACK, found.kelvin), **found.fields}
+    return Reply(key, fields)
+
+
+def _video_settings(model: Resolved, data: Any) -> dict[FieldKey, object]:
+    body = data.mode_body
+    if model.video is None or getattr(data.mode, "name", None) != "video" or isinstance(body, bytes):
+        return {}
+    return {f"video_{name}": value for name, value in model.video.contract.observe(body).items()}
+
+
+def _display_setting(model: Resolved, data: Any) -> dict[FieldKey, object]:
+    payload, name = data.payload, getattr(data.setting, "name", None)
+    balance = model.video.white_balance if model.video is not None else None
+    if balance is not None and name == balance.setting:
+        return {Read.WHITE_BALANCE.value: balance.observe(payload)}
+    if name not in model.reads:
+        return {}
+    match name:
+        case Read.BLACK_BORDER:
+            return {name: payload.is_on == 1}
+        case Read.WHOLE_RELATIVE_BRIGHTNESS:
+            return {name: payload.level}
+        case Read.BLANK_SCREEN:
+            low_brightness, same_tone = BlankScreenDetection.low_brightness, BlankScreenDetection.same_tone
+            detection = low_brightness if payload.detection == low_brightness else same_tone
+            policy = BlankScreenPolicy(int(detection), payload.low_brightness_seconds, payload.same_tone_seconds)
+            return {name: (payload.is_on == 1, policy)}
+    return {}
+
+
+def _ack_key(model: Resolved, header: int, opcode: int, selector: int | None) -> AckKey:
+    key = (ACK, header, opcode)
+    if selector is not None and model.dreamview and model.dreamview.commands.ack_names_setting:
+        return (*key, int(selector))
+    return key
+
+
+def reply_keys(model: Resolved, frames: list[bytes]) -> list[ReplyKey | None]:
+    """The reply each frame should draw, matching `decode`; upload data frames draw none."""
+    root = schema_root(model.schema)
+    ends = {end: parse(root.UploadBody, envelope).subtype for end, envelope in uploads(frames)}
+    word_indexed_ends = {
+        end: parse(root.WordIndexedUploadBody, envelope).subtype for end, envelope in word_indexed_uploads(frames)
+    }
+    early_upload_ends = {end for end, _body in early_uploads(frames)}
+    keys: list[ReplyKey | None] = []
+    for position, frame in enumerate(frames):
+        write = parse(root.Write, frame)
+        key: ReplyKey | None = None
+        if write.header == BYTE_INDEX_UPLOAD_PREFIX:
+            key = (ACK, BYTE_INDEX_UPLOAD_PREFIX, ends[position]) if position in ends else None
+        elif write.header == WORD_INDEX_UPLOAD_PREFIX:
+            key = (
+                (ACK, WORD_INDEX_UPLOAD_PREFIX, word_indexed_ends[position]) if position in word_indexed_ends else None
+            )
+        elif write.header == EARLY_UPLOAD_PREFIX:
+            key = (ACK, EARLY_UPLOAD_PREFIX, EARLY_UPLOAD_COMMAND) if position in early_upload_ends else None
+        elif write.header == BULK_PREFIX:
+            presets = model.device_presets is not None and model.device_presets.combined
+            key = (Read.LAMP_PRESETS.value if presets else Read.BULK_STATUS.value, 0)
+        elif write.header == QUERY_PREFIX:
+            query = write.body
+            domain = query.domain.name
+            light_status = domain == Read.HARDWARE and getattr(query.body, "light_status", False)
+            if domain in model.status.part_status.replies and (domain != Read.HARDWARE or light_status):
+                domain = Read.PARTS.value
+            selected = "selector" if domain == Read.HARDWARE and light_status else "setting"
+            key = (domain, int(getattr(query.body, "group", getattr(query.body, selected, 0))))
+        else:
+            opcode = write.body.opcode
+            selector = write.body.body.setting if opcode.name == "dreamview_module" else None
+            key = _ack_key(model, write.header, int(opcode), selector)
+        keys.append(key)
+    return keys
+
+
+def _bulk_fields(model: Resolved, name: str | None, body: Any) -> dict[FieldKey, object] | None:
+    """None leaves an opaque record out of duplicate detection."""
+    if name and (switches := model.status.part_status.combined.get(name)):
+        return dict(switches(model, body) or {})
+    match name:
+        case Read.POWER:
+            return {"power": bool(body.is_on)}
+        case Read.BRIGHTNESS:
+            return {"brightness": model.status.brightness_reply(body.percent)}
+        case Read.COLOUR_MODE:
+            if model.static_colour and _names(body.mode, body.mode_body, "static"):
+                return dict(_static_reply(model.static_colour, body).fields)
+            return {"mode": _mode(model, body.mode, body.mode_body)}
+        case Read.SEGMENTS:
+            return _segment_fields(model, body) if Read.SEGMENTS in model.reads else {}
+        case Read.PARTS:
+            return {
+                ("part", p.enable): bool(body.parts[p.enable].enabled)
+                for p in model.parts
+                if p.enable < len(body.parts)
+            }
+        case Read.POWER_ON_BEHAVIOUR | Read.GRADUAL:
+            if name not in model.reads:
+                return {}
+            return {name: int(body.value == 1) if name == Read.GRADUAL else int(body.state)}
+    return None
+
+
+def _bulk_records(model: Resolved, records: list[Any]) -> Iterable[Any]:
+    minimum = model.status.minimum_page_lights
+    if minimum is not None and any(
+        getattr(record.domain, "name", None) == Read.PHYSICAL_IC_COUNT and record.body.count < minimum
+        for record in records
+    ):
+        return (record for record in records if getattr(record.domain, "name", None) != Read.SEGMENTS)
+    return records
+
+
+def _bulk_reply(model: Resolved, payload: Any, factory_geometry: Callable[[], Geometry] | None) -> Reply:
+    fields: dict[FieldKey, object] = {}
+    identity: dict[str, str] = {}
+    seen: set[tuple[int, int]] = set()
+    corrected: dict[FieldKey, object] = {}
+    music = None
+    for record in _bulk_records(model, payload.records):
+        name, body = getattr(record.domain, "name", None), record.body
+        if name == Read.PHYSICAL_IC_COUNT and name in model.status.bulk_connect:
+            geometry = factory_geometry() if factory_geometry is not None else model.geometry
+            if installed := _installed_lights(geometry, body.count, (name, 0)):
+                fields.update(installed.fields)
+                identity.update(installed.identity)
+        elif name == "device_info" and model.status.bulk_connect:
+            if (controller := getattr(body.selector, "name", None)) in {"ble", "wifi"}:
+                prefix = "wifi_" if controller == "wifi" else ""
+                for kind in ("firmware", "hardware"):
+                    version = getattr(body.detail, kind)
+                    major, minor, patch = version.major, version.minor, version.patch
+                    if (major or minor or patch) and min(major, minor, patch) >= 0:
+                        identity[prefix + kind] = f"{major}.{minor:02d}.{patch:02d}"
+        elif (detail := _bulk_fields(model, name, body)) is not None:
+            if name == Read.COLOUR_MODE:
+                music = model.status.read_music(body).detail
+            if "power" in fields and "power" in detail and fields["power"] != detail["power"]:
+                raise ValueError("conflicting master power")
+            fields.update(detail | _own_fields(model, name, body))
+        elif own := _own_fields(model, name, body):
+            corrected.update(own)
+        else:
+            continue
+        position = body.group if name == Read.SEGMENTS else body.selector if name == "device_info" else 0
+        key = (int(record.domain), position)
+        if key in seen:
+            raise ValueError("duplicate bulk record")
+        seen.add(key)
+    fields.update(corrected)
+    if model.own.gathered:
+        fields.update(model.own.gathered(model, payload.records))
+    return Reply((Read.BULK_STATUS.value, 0), fields, identity=identity, inline_music=music)

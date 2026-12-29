@@ -1,0 +1,45 @@
+"""H1771 main and back lights."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+
+from ..identity import product_identity
+from ..product import Declaration, Operations, Reports, Specification, Unit
+from ..status import Connection, Read
+from ..vocab import StaticColour, on_pages, or_as_tint, send_sections
+from .effects import NATIVE
+from .music import MUSIC
+from .parts import OWN_PROTOCOL, PARTS
+from .sections import KELVIN
+
+identity = product_identity(protocols=("1/1", "1/2"))
+connection = Connection(bulk_partial=True, fresh_only=frozenset({Read.GRADUAL}))
+
+
+def describe(unit: Unit, spec: Specification, via: Operations, read: Reports) -> Iterator[Declaration]:
+    colour = StaticColour(send_sections, on_pages, or_as_tint)
+    white = via.kelvin(*KELVIN, palette_aliases=True)
+
+    yield spec.light(
+        power=via.power,
+        brightness=via.percent,
+        rgb=colour,
+        white=white,
+        confirm_rgb=Read.SEGMENTS,
+        confirm_white=Read.SEGMENTS,
+    )
+    yield spec.parts(source_0=(1, 2, 3), source_1=(4,)).controls(
+        power=via.indexed_switch, rgb=via.fill_sections, white=white, brightness=via.set_section_levels
+    )
+    yield spec.sections(4, rgb=colour, white=white, brightness=via.relative_level)
+    yield spec.settings(via.gradual, via.power_return)
+
+    yield spec.scenes(unit.menu.scenes, via.select_or_upload)
+    yield spec.music(MUSIC, sensitivity=(0, 99))
+    yield spec.sync(via.music_group, max_members=10, same_brightness=True)
+    yield spec.design(unit.menu.dual_section(NATIVE), via.upload_then_start)
+
+    yield PARTS
+    yield OWN_PROTOCOL
+    yield spec.reports(read.mode, read.sections(4))

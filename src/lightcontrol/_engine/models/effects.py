@@ -1,0 +1,112 @@
+"""Upload routes and native effect families."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
+from enum import StrEnum
+from typing import Any
+
+from ..protocol.transport import Transfer
+from .editing import Editor, OwnBody
+from .layered_presets import LayeredReply
+
+_CATALOGUE_MARKER = b"\x50"
+
+
+@dataclass(frozen=True)
+class NativePreset:
+    preset_id: int
+    name: str
+    family: int
+    body: OwnBody
+    template: str | None = None  # Studio's name for it, where the preset's number is not enough
+
+
+class EffectKind(StrEnum):
+    """An uploaded effect that shared code names."""
+
+    NATIVE_DIY = "native_diy"
+    NATIVE_PAINT = "native_paint"
+    ACCUMULATION = "accumulation"
+    DUAL_SECTION = "dual_section"
+    SPATIAL = "spatial"
+    PROJECTION = "projection"
+    DRAWING = "drawing"
+    GROUPED = "grouped"
+    PAINTED = "painted"  # a colour for each segment
+    PALETTE = "palette"  # one palette DIY effect
+    PALETTE_COMBINED = "palette_combined"  # several palette DIY effects at once
+    LAYERED = "layered"  # authored layers
+
+
+type EffectName = str  # an `EffectKind`, or a name of the lamp's own
+
+
+class Start(StrEnum):
+    """The selector that starts an uploaded effect; values are the colour mode the lamp then reports."""
+
+    DIY = "diy"
+    SCENE = "scene"
+
+
+@dataclass(frozen=True)
+class EffectRoute:
+    """How a lamp takes one kind of uploaded effect: the transfer its body travels in, and what starts it."""
+
+    transfer: Transfer
+    start: Start
+    default_code: int | None = field(default=None, kw_only=True)
+    fixed_code: int | None = field(default=None, kw_only=True)
+    destination_range: tuple[int, int] | None = field(default=None, kw_only=True)
+    upload_destination: bool = field(default=False, kw_only=True)
+    upload_reply: LayeredReply = field(default="status", kw_only=True)
+    confirm_start: bool = field(default=False, kw_only=True)
+    before_write_interval: float | None = field(default=None, kw_only=True)
+    editor: Editor | None = field(default=None, kw_only=True)
+
+    def destination(self, code: int | None) -> int:
+        assert self.destination_range is not None
+        low, high = self.destination_range
+        if type(code) is not int or not low <= code <= high:
+            raise ValueError(f"needs a DIY destination from {low} to {high}")
+        return code
+
+
+@dataclass(frozen=True)
+class NativeFamily:
+    """How one native effect family's body travels, for the lamp's own scenes and for content authored for it."""
+
+    body: EffectName  # the body's format
+    transfer: Transfer
+    subtype: int  # the upload subtype the body travels under
+    read: Callable[[Any, Mapping[str, Any]], OwnBody] | None = None  # saved content to its body
+    open_scene: Callable[[bytes], OwnBody] | None = None  # a catalogue scene's body, to edit
+    set_speeds: Callable[[bytes, tuple[int, ...]], bytes] | None = None  # in its catalogue scenes
+    rewrite_scene: Callable[[bytes], bytes] | None = None  # its catalogue body as the lamp's editor writes it
+    marked: bool = False  # its catalogue bodies start with a marker that the lamp is never sent
+
+    def from_catalogue(self, body: bytes) -> bytes:
+        if not self.marked:
+            return body
+        if body[:1] != _CATALOGUE_MARKER:
+            raise ValueError("native catalogue body has no marker")
+        return body[1:]
+
+    def to_catalogue(self, body: bytes) -> bytes:
+        return _CATALOGUE_MARKER + body if self.marked else body
+
+
+DIY_ROUTE = EffectRoute(Transfer.BYTE_INDEX, Start.DIY)
+EDITOR_ROUTE = replace(DIY_ROUTE, destination_range=(1, 240))
+EARLY_EDITOR_ROUTE = replace(EDITOR_ROUTE, transfer=Transfer.EARLY)
+WORKSHOP_ROUTE = EffectRoute(Transfer.BYTE_INDEX, Start.SCENE, default_code=402, upload_reply="prefix_status")
+FIXED_WORKSHOP_ROUTE = EffectRoute(Transfer.BYTE_INDEX, Start.SCENE, fixed_code=402, upload_reply="prefix_status")
+
+
+@dataclass(frozen=True)
+class NativeEffects:
+    """The native effect families a lamp's editors use, and the designs they start from."""
+
+    families: Mapping[int, NativeFamily]
+    presets: tuple[NativePreset, ...] = ()

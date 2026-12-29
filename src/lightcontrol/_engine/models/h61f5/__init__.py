@@ -1,0 +1,38 @@
+"""H61F5 Strip Light 2 Pro."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+
+from ..identity import product_identity
+from ..product import Declaration, Operations, Reports, Specification, Unit
+from ..status import Connection
+from ..vocab import StaticColour, normal_layers, on_pages, or_as_tint, send_sections
+from .music import music
+
+identity = product_identity(query="physical_ic_count", protocols=("2/2", "3/1", "4/1"))
+connection = Connection(retained_palette=True)
+
+
+def describe(unit: Unit, spec: Specification, via: Operations, read: Reports) -> Iterator[Declaration]:
+    colour = StaticColour(send_sections, on_pages, or_as_tint)
+    # The calibration menu ends at 100, but the reply can span the full section mask.
+    lights = read.installed_lights(nominal=50, maximum=100, physical_limit=56 * 5)
+    white = via.kelvin(1000, 10000) if unit.protocol == "4/1" else via.kelvin(2700, 6500)
+
+    yield spec.layout(lights=lights)
+    yield spec.light(power=via.power, brightness=via.percent, rgb=colour, white=white)
+    yield spec.sections(
+        lights.groups(5, limit=56, round_up=True), rgb=colour, brightness=via.relative_level, white=white
+    )
+    yield spec.settings(via.gradual, via.power_return)
+
+    yield spec.scenes(unit.menu.scenes, via.select_or_upload)
+    yield spec.music(music, via.music, sensitivity=(0, 99))
+    yield spec.sync(via.music_group, max_members=10, same_brightness=True)
+    yield spec.device_presets(limit=6)
+    yield spec.design(unit.menu.palettes(combined=True), via.upload_then_start)
+    yield spec.design(unit.menu.paint(lights), via.upload_then_start)
+    yield spec.design(unit.menu.layers(normal_layers), via.fixed_workshop_then_start)
+
+    yield spec.reports(read.mode, read.sections(4))

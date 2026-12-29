@@ -1,0 +1,69 @@
+"""H6182 TV Backlight."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+
+from ..identity import product_identity
+from ..product import Declaration, Operations, Reports, Specification, Unit
+from ..status import Read
+from ..vocab import (
+    BLOOM,
+    DYNAMIC_AND_SOFT,
+    SHINY,
+    WHOLE_BASIC_PALETTE,
+    flagged,
+    or_as_tint,
+    send_whole_early,
+    signed,
+    single_music,
+    style_by_code,
+    style_by_flag,
+    swatch_as_white,
+    swatch_with_temperature,
+)
+
+identity = product_identity(
+    protocols=("2/1",),
+    named=("GBK_",),
+    original_names=("ihoment_H6182_", "Govee_H6182_", "Minger_H6182_", "GVH6182_", "GV6182_", "GV6182"),
+    listed_only=True,
+)
+
+
+def describe(unit: Unit, spec: Specification, via: Operations, read: Reports) -> Iterator[Declaration]:
+    fw, hw, pair = unit.firmware, unit.hardware, unit.protocol
+    type_two = pair == "2/1"
+    first_board = hw.at_least("1.00.00") and hw.below("2.00.00")
+    upload = via.strip_palette_upload if type_two else via.early_upload_then_start
+    white = via.kelvin(2000, 9000)
+
+    yield spec.light(
+        power=via.power,
+        brightness=via.scaled(20, 254) if first_board and not type_two else via.percent,
+        rgb=swatch_with_temperature(white.kelvin, repeat_tint=True, read=signed, agrees=or_as_tint)
+        if type_two
+        else swatch_as_white(send_whole_early, white.kelvin, read=flagged, agrees=or_as_tint),
+        white=white,
+        confirm_rgb=Read.COLOUR_MODE,
+        confirm_white=Read.COLOUR_MODE,
+    )
+    if first_board:
+        yield spec.scenes(unit.menu.scenes.only(4, 5, 7, 8, 9, 10, 16), via.select_scene)
+    elif type_two and fw.at_least("1.03.00"):
+        yield spec.scenes(unit.menu.scenes, via.select_or_upload)
+    else:
+        yield spec.scenes(unit.menu.scenes.only(0, 1, 4, 5, 7, 8, 9, 10, 16), via.select_scene)
+    if type_two and unit.picker_palettes:
+        music, start, reply = (*DYNAMIC_AND_SOFT, BLOOM, SHINY), via.music, style_by_code
+    elif type_two:
+        music, start, reply = DYNAMIC_AND_SOFT, via.music, style_by_flag
+    else:
+        music, start, reply = DYNAMIC_AND_SOFT[:1], via.single_music, single_music
+    yield spec.music(music, start, sensitivity=(0, 99), confirm=read.ack if reply is style_by_flag else None)
+    yield spec.design(unit.menu.palettes(WHOLE_BASIC_PALETTE, combined=True), upload)
+
+    yield spec.reports(
+        read.mode,
+        read.music(reply),
+    )

@@ -1,0 +1,392 @@
+"""Device requests and their parameters."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, fields
+from typing import Any
+
+from ...models.appearance import SourceEdit
+from ...models.editing import OwnBody
+from ...models.geometry import SceneGroupLayout
+from ...models.product import Resolved
+from ...models.video import VideoRequest
+from ...models.vocab import (
+    BlankScreenPolicy,
+    EffectName,
+    LayeredReply,
+    Read,
+    ReadName,
+    RegisterName,
+    VideoSetting,
+    VideoSettings,
+)
+from ...protocol.converters import PERCENT_MAX, Rgb
+from ...protocol.frame import guard
+from ...protocol.writers import (
+    effect_bodies,
+    video_settings,
+)
+from ..status import FieldKey
+
+
+@dataclass(frozen=True)
+class Power:
+    on: bool
+
+
+@dataclass(frozen=True)
+class Brightness:
+    percent: int
+
+
+type BulbColours = tuple[Rgb, Rgb, Rgb]
+
+
+@dataclass(frozen=True)
+class Colour:
+    rgb: Rgb
+
+
+@dataclass(frozen=True)
+class ColourTemp:
+    kelvin: int
+
+
+@dataclass(frozen=True)
+class SegmentColour:
+    # One write per (segments, colour) group; three colours run down each bulb, top first.
+    groups: tuple[tuple[tuple[int, ...], Rgb | BulbColours], ...]
+
+
+@dataclass(frozen=True)
+class SegmentBrightness:
+    segments: tuple[int, ...]
+    percent: int
+    reported: bool = field(default=False, kw_only=True, compare=False)  # repeated from the lamp, not asked for
+
+
+@dataclass(frozen=True)
+class SegmentColourTemp:
+    segments: tuple[int, ...]
+    kelvin: int
+    companion: Rgb | None = None
+
+
+@dataclass(frozen=True)
+class PartPower:
+    """Switch one part of the lamp on or off."""
+
+    key: str
+    on: bool
+    mask: int | None = None  # filled from a fresh read while the device lock is held
+
+
+@dataclass(frozen=True)
+class RunAction:
+    """Do something once that the lamp declares by name."""
+
+    name: str
+
+
+@dataclass(frozen=True)
+class Query:
+    read: ReadName
+    group: int = 0  # segment page, 1-based
+    standalone: bool = field(default=False, kw_only=True)
+
+
+@dataclass(frozen=True)
+class Scene:
+    key: str  # catalogue selector name
+    speed: int | None = None  # a speed option the scene offers; None: its default
+    body: bytes | None = None  # the user's own version of the scene; None: the catalogue's
+
+
+@dataclass(frozen=True)
+class SceneGroups:
+    keys: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class SetSceneGroupLayout:
+    """Divide the installed lights into new scene groups, only while the lamp still reports `expected`."""
+
+    expected: SceneGroupLayout
+    groups: SceneGroupLayout
+
+
+@dataclass(frozen=True)
+class MusicIntent:
+    mode: str
+    retained: int = field(default=0, kw_only=True)
+    sensitivity: int | None = None  # None: the model's default
+    calm: bool | None = None
+    colour: Rgb | None = None
+    palette: tuple[Rgb, ...] | None = None
+    parameters: tuple[tuple[str, Any], ...] = ()
+    auto_colour: bool = False
+    power_on: bool = True
+    sensitivity_only: bool = False
+    colour_target: str | None = None
+    whole_colour: bool = False
+    part_palettes: tuple[tuple[str, tuple[Rgb, ...]], ...] = ()
+
+
+@dataclass(frozen=True)
+class VideoIntent(VideoRequest):
+    """A setting left None keeps the current value where applicable."""
+
+    settings: tuple[VideoSettingIntent, ...] = ()
+    carried: tuple[tuple[str, object], ...] = ()  # further reported fields the command repeats
+    # Fields repeated from the lamp rather than asked for.
+    reported: frozenset[str] = field(default=frozenset(), compare=False)
+
+
+VIDEO_MODE_FIELDS = tuple(f.name for f in fields(VideoSettings))
+
+
+@dataclass(frozen=True)
+class WhiteBalance:
+    position: int  # from 1
+
+
+@dataclass(frozen=True)
+class EdgeBrightness:
+    levels: tuple[int, ...]  # in the model's edge order
+
+    def frames(self, m: Resolved, retained: bytes | None = None, count: int | None = None) -> list[bytes]:
+        """A shared register is valid to plan, but cannot be encoded until its pair is read."""
+        _require(m, VideoSetting.RELATIVE_BRIGHTNESS)
+        assert m.video is not None
+        if m.video.inline_zones:
+            raise ValueError("inline video brightness requires a fresh mode reply")
+        if len(self.levels) != len(m.video.zones):
+            raise ValueError(f"relative brightness needs a level for each of {', '.join(m.video.zones)}")
+        if any(type(level) is not int or not 1 <= level <= PERCENT_MAX for level in self.levels):
+            raise ValueError("relative brightness needs one percentage per edge")
+        if m.edge_evidence == Read.RELATIVE_BRIGHTNESS and retained is None:
+            return []
+        if retained and count == len(self.levels) + len(retained):
+            return guard(m.schema, [video_settings.relative_brightness((*self.levels, *retained))], m.transfers)
+        return guard(m.schema, [video_settings.relative_brightness(self.levels, retained or b"")], m.transfers)
+
+
+@dataclass(frozen=True)
+class BlankScreen:
+    enabled: bool
+    policy: BlankScreenPolicy | None = None
+
+
+@dataclass(frozen=True)
+class WholeRelativeBrightness:
+    level: int
+
+
+@dataclass(frozen=True)
+class BlackBorder:
+    enabled: bool
+
+
+@dataclass(frozen=True)
+class VideoRegister:
+    """A setting that only some lamps have, by the read that shows it."""
+
+    read: ReadName
+    value: int | tuple[int, ...]
+
+
+type VideoSettingIntent = (
+    WhiteBalance | EdgeBrightness | WholeRelativeBrightness | BlankScreen | BlackBorder | VideoRegister
+)
+
+
+DISPLAY_SETTING = "display_setting"
+
+
+@dataclass(frozen=True)
+class DreamviewSwitch:
+    enabled: bool
+
+
+@dataclass(frozen=True)
+class DreamviewSaturation:
+    percent: int
+
+
+@dataclass(frozen=True)
+class DreamviewSample:
+    area: str  # all, part
+    content: str  # game, movie
+
+
+@dataclass(frozen=True)
+class DreamviewSound:
+    enabled: bool
+    softness: int
+
+
+@dataclass(frozen=True)
+class DreamviewSameBrightness:
+    enabled: bool
+
+
+@dataclass(frozen=True)
+class DreamviewMemberBrightness:
+    position: int  # 0 is the lamp itself, or the whole group with one brightness; members from 1
+    level: int
+
+
+@dataclass(frozen=True)
+class DreamviewMemberConnection:
+    member: int  # from 0, in group order
+    connected: bool
+
+
+type DreamviewIntent = (
+    DreamviewSwitch
+    | DreamviewSaturation
+    | DreamviewSample
+    | DreamviewSound
+    | DreamviewSameBrightness
+    | DreamviewMemberBrightness
+    | DreamviewMemberConnection
+)
+
+
+DREAMVIEW_INTENTS = (
+    DreamviewSwitch,
+    DreamviewSaturation,
+    DreamviewSample,
+    DreamviewSound,
+    DreamviewSameBrightness,
+    DreamviewMemberBrightness,
+    DreamviewMemberConnection,
+)
+
+
+@dataclass(frozen=True)
+class SetRegister:
+    register: RegisterName
+    value: int
+
+
+@dataclass(frozen=True)
+class SetLightCount:
+    count: int
+
+
+@dataclass(frozen=True)
+class SetOwn:
+    """A setting whose meaning belongs to the lamp, with its values by name."""
+
+    name: str
+    values: Mapping[str, object]
+
+
+@dataclass(frozen=True)
+class PaintDiy:
+    """A painted DIY body: zero-based segment groups sharing one fill, activated by `code`."""
+
+    effect: int
+    speed: int
+    brightness: int
+    background: Rgb
+    groups: tuple[tuple[Rgb, tuple[int, ...]], ...]
+    code: int
+
+
+@dataclass(frozen=True)
+class PaletteDiy:
+    """A palette DIY body: one family and variant, or a combination of them, activated by `code`."""
+
+    pairs: tuple[tuple[int, int], ...]
+    speed: int
+    palette: tuple[Rgb, ...]
+    combined: bool
+    code: int
+    own_body: bytes | None = None  # built by the lamp's own palette
+
+
+@dataclass(frozen=True)
+class LayeredEffect:
+    """Authored layers uploaded like a layered scene and activated through scene `code`."""
+
+    layers: tuple[effect_bodies.Layer, ...]
+    code: int
+    scene: bool = False
+    reply: LayeredReply = "status"
+
+
+@dataclass(frozen=True)
+class AuthoredUpload:
+    kind: EffectName
+    code: int
+    payload: bytes
+
+
+@dataclass(frozen=True)
+class NativeEffect:
+    body: OwnBody
+    code: int
+    family: int
+    scene: bool = False  # the lamp's own scene, started as a scene; else authored content, started as its route says
+    speeds: tuple[int, ...] = ()
+    spatial: bool = False
+
+
+Uploaded = PaintDiy | PaletteDiy | LayeredEffect | NativeEffect | AuthoredUpload
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    """A complete static appearance for Effect Off."""
+
+    appearance: Mapping[FieldKey, object]
+
+
+@dataclass(frozen=True)
+class PutBack:
+    """Leave whatever runs and put a snapshot back, as one request. Power is never touched."""
+
+    snapshot: Snapshot
+
+
+type Intent = (
+    Power
+    | Brightness
+    | Colour
+    | ColourTemp
+    | SegmentColour
+    | SegmentBrightness
+    | SegmentColourTemp
+    | PartPower
+    | RunAction
+    | Query
+    | Scene
+    | SceneGroups
+    | SetSceneGroupLayout
+    | MusicIntent
+    | VideoIntent
+    | SourceEdit
+    | WhiteBalance
+    | EdgeBrightness
+    | BlankScreen
+    | BlackBorder
+    | VideoRegister
+    | WholeRelativeBrightness
+    | SetRegister
+    | SetLightCount
+    | SetOwn
+    | DreamviewIntent
+    | Uploaded
+    | PutBack
+)
+
+
+type Saved = Callable[[Intent], Intent | None]
+
+
+def _require(m: Resolved, setting: VideoSetting) -> None:
+    if setting not in m.video_settings:
+        raise ValueError(f"{m.sku} with this firmware does not support video {setting}")

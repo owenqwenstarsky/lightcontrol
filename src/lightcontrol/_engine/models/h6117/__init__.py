@@ -1,0 +1,108 @@
+"""H6117 strip."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+
+from ..identity import product_identity
+from ..product import Declaration, Operations, Reports, Specification, Unit
+from ..status import ColourMode, Connection, Pacing
+from ..vocab import (
+    EARLY_STRIP_PALETTE,
+    MASKED_MUSIC_MODES,
+    PLAIN_MUSIC_MODES,
+    STANDARD_MUSIC_MODES,
+    StaticColour,
+    flagged,
+    normal_layers,
+    on_pages,
+    on_pages_unless_early,
+    or_as_tint,
+    send_masked_sections,
+    send_sections,
+    send_whole_early,
+)
+from .music import uploaded_effects
+
+identity = product_identity(
+    protocols=("1/1", "1/2", "2/1", "2/2", "3/1"), protocol_names=("ihoment_", "Govee_", "Minger_", "GBK_")
+)
+connection = Connection(pacing=Pacing(byte_index_upload_interval=0.12, identity_interval=0.12))
+# Tags that only the later controller uses.
+_LATER_MODES = frozenset({ColourMode.early_music, ColourMode.styled_music, ColourMode.big_endian_static})
+
+
+def describe(unit: Unit, spec: Specification, via: Operations, read: Reports) -> Iterator[Declaration]:
+    fw, hw, pair = unit.firmware, unit.hardware, unit.protocol
+    early = pair in ("1/1", "1/2")
+    shared_reader = hw.at_least("1.00.02")
+    segmented = shared_reader or fw.at_least("1.03.18")
+    later = pair in ("2/1", "2/2", "3/1")
+    levels = shared_reader and (later or fw.at_least("1.06.00"))
+    layers = shared_reader and (later or fw.at_least("1.04.00"))
+    upload = via.strip_palette_upload if later else via.early_upload_then_start
+    white = via.kelvin(2000, 9000)
+    if shared_reader or segmented:
+        reads = on_pages_unless_early if shared_reader else on_pages
+        colour = StaticColour(
+            send_sections if shared_reader and fw.at_least("1.06.00") else send_masked_sections,
+            reads,
+            or_as_tint,
+        )
+    else:
+        colour = StaticColour(send_whole_early, flagged, or_as_tint)
+    lights = 50
+
+    yield spec.layout(lights=lights)
+    yield spec.light(
+        power=via.power, brightness=via.scaled(6, 254) if unit.first_board else via.percent, rgb=colour, white=white
+    )
+    if segmented:
+        yield spec.sections(15, rgb=colour, brightness=via.relative_level if levels else None)
+        yield spec.settings(via.gradual(recover=shared_reader))
+    if shared_reader and pair == "3/1":
+        yield spec.settings(via.power_return(readable=False))
+    if shared_reader and fw.at_least("1.04.00"):
+        yield spec.scenes(unit.menu.scenes, via.select_or_upload)
+    else:
+        yield spec.scenes(
+            unit.menu.scenes.only(
+                *((0, 1, 4, 5, 7, 8, 9, 10, 15, 16, 21, 22) if shared_reader else (0, 1, 4, 5, 7, 8, 9, 15))
+            ),
+            via.select_scene,
+        )
+    uploaded_music = (
+        (early and fw.at_least("1.07.00") and shared_reader)
+        or (later and fw.at_least("2.04.00") and hw.in_half_open_range("2.01.00", "2.02.00"))
+        or (
+            later
+            and fw.at_least("3.01.00")
+            and (hw.in_half_open_range("3.00.00", "3.04.00") or hw.in_half_open_range("3.05.00", "4.00.00"))
+        )
+    )
+    inline = (
+        MASKED_MUSIC_MODES
+        if shared_reader and early
+        else (STANDARD_MUSIC_MODES if shared_reader and later else PLAIN_MUSIC_MODES)
+    )
+    yield spec.music(
+        (*inline, *uploaded_effects(lights)) if uploaded_music else inline,
+        via.masked_music if shared_reader and early else via.music if shared_reader and later else via.plain_music,
+        sensitivity=(0, 99),
+    )
+    palettes = (
+        unit.menu.palettes(combined=True)
+        if shared_reader
+        else unit.menu.palettes(EARLY_STRIP_PALETTE, combined=fw.at_least("1.02.03"))
+    )
+    yield spec.design(palettes, upload)
+    if levels:
+        yield spec.design(unit.menu.paint(lights), via.upload_then_start(default=800))
+    if layers:
+        yield spec.design(unit.menu.layers(normal_layers), via.workshop_then_start)
+    yield spec.reports(read.mode if shared_reader else read.mode(unused=_LATER_MODES))
+    if not shared_reader and segmented:
+        yield spec.reports(read.sections(4, colour_only=True))
+    elif shared_reader:
+        report = read.sections(3 if levels else 4, colour=read.tint, colour_only=not levels)
+        yield spec.reports(report)

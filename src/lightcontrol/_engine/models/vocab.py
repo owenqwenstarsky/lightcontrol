@@ -1,0 +1,577 @@
+"""Shared vocabulary for model files. Data shapes only; a typo fails at import."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from dataclasses import KW_ONLY, dataclass, replace
+from enum import StrEnum
+from types import MappingProxyType
+from typing import Literal, NamedTuple, Protocol
+
+from ..protocol.advertisement import ProtocolId
+from ..protocol.converters import (
+    RGB_WHITE,
+    BarMask,
+    KelvinRange,
+    brightness_percent,
+)
+from ..protocol.transport import Transfer
+from ..protocol.writers import (
+    early_commands,
+    parts,
+    standard_commands,
+    standard_queries,
+)
+from ..protocol.writers.counted_palette_music import CountedPaletteMusic
+from ..protocol.writers.effect_bodies import (
+    QuantitySelection,
+    RandomSelection,
+    Subtype,
+)
+from .authoring import (
+    BACKLIGHT_PALETTE,
+    EARLY_STRIP_FOUR_COLOURS,
+    EARLY_STRIP_PALETTE,
+    FLOOR_LAMP_PALETTE,
+    PALETTE_BLINKING,
+    PALETTE_CHASE,
+    PALETTE_FADE,
+    PALETTE_FLOW,
+    PALETTE_JUMPING,
+    PALETTE_MARQUEE,
+    PALETTE_STREAM,
+    STANDARD_PALETTE,
+    STRIP_NON_MUSIC_FAMILIES,
+    WHOLE_BASIC_PALETTE,
+    WHOLE_LIGHT_PALETTE,
+    OwnPaletteFamily,
+    PaintSpec,
+    PaintStyle,
+    PaletteDesign,
+    PaletteFamily,
+    PaletteSpec,
+    PaletteSubstyle,
+)
+from .capabilities import Capability
+from .effects import (
+    EffectKind,
+    EffectName,
+    EffectRoute,
+    NativeEffects,
+    NativeFamily,
+    NativePreset,
+    Start,
+)
+from .geometry import Geometry, SectionLayout
+from .identity import ProtocolConflictError
+from .layer_patterns import BULB_RIBBON, bulb_spin_layers, rgbic_layers_with_variants
+from .layered_presets import (
+    DEFAULT_BLANK_LAYER,
+    LayeredAreaSpec,
+    LayeredMovementSpec,
+    LayeredPreset,
+    LayeredReply,
+    rgbic_layers,
+)
+from .layered_presets import _brightness as brightness_block
+from .layered_presets import _layer as preset_layer
+from .music import (
+    BLUE,
+    CYAN,
+    DYNAMIC_AND_SOFT,
+    GREEN,
+    MASKED_MUSIC_MODES,
+    MUSIC_PALETTE,
+    MUSIC_PALETTE_MAX,
+    NO_COLOUR,
+    ORANGE,
+    PLAIN_MUSIC_MODES,
+    RED,
+    STANDARD_MUSIC_MODES,
+    VIOLET,
+    YELLOW,
+    EarlyMusicCode,
+    FloorMusicCode,
+    Music,
+    MusicCode,
+    MusicMode,
+    MusicParameterSpec,
+    MusicPreset,
+    Rgb,
+)
+from .music_effects import (
+    BLOOM,
+    ENERGETIC_WITH_PALETTE,
+    SHINY,
+    SeparationGradient,
+    capped_day_and_night,
+    capped_piano_keys,
+    counted_palette,
+    day_and_night_by_speed,
+    fountain,
+    hopping,
+    panel_effect,
+    scaled_day_and_night,
+    scaled_piano_keys,
+    sensitivity_alone,
+    separation,
+)
+from .music_replies import (
+    described_music,
+    every_colour_inline,
+    single_music,
+    style_and_sensitivity,
+    style_by_code,
+    style_by_flag,
+    styled_music,
+)
+from .normal_presets import normal_layers
+from .part_status import INDIVIDUAL_SWITCHES
+from .scenes import Scenes
+from .static_colour import (
+    StaticColour,
+    exactly,
+    flagged,
+    on_pages,
+    on_pages_unless_early,
+    or_as_tint,
+    send_masked_sections,
+    send_sections,
+    send_whole,
+    send_whole_early,
+    send_whole_tinted,
+    signed,
+    swatch_as_white,
+    swatch_with_temperature,
+    white_by_bar,
+    whole,
+    whole_unless_early,
+)
+from .status import (
+    COUNT_READS,
+    IDENTITY_READS,
+    VERSION_READS,
+    Clock,
+    ConnectRead,
+    Pacing,
+    PolledRead,
+    Read,
+    ReadName,
+)
+
+NATIVE_BODY_SUBTYPE = Subtype.native_layers
+EARLY_COMMANDS = early_commands
+COLOUR_SEGMENTS = standard_queries.colour_segments
+
+
+class VideoSetting(StrEnum):
+    """What a video profile may set besides its mode; values are Studio's control names."""
+
+    CAPTURE_REGION = "capture_region"
+    SATURATION = "saturation"
+    SOUND_EFFECTS = "sound_effects"
+    WHITE_BALANCE = "white_balance"
+    RELATIVE_BRIGHTNESS = "relative_brightness"
+    BLANK_SCREEN = "blank_screen"
+    WHOLE_RELATIVE_BRIGHTNESS = "whole_relative_brightness"
+    BLACK_BORDER = "black_border"
+
+
+# Every video lamp takes these in its mode command; the rest depend on identity.
+VIDEO_MODE_SETTINGS = frozenset({VideoSetting.CAPTURE_REGION, VideoSetting.SATURATION})
+
+
+class Register(StrEnum):
+    """A one-value setting that shared code names."""
+
+    POWER_ON_BEHAVIOUR = "power_on_behaviour"
+    GRADUAL = "gradual"  # colours blend between sections
+    CURRENT_LIMIT = "current_limit"
+    STRIP_DIRECTION = "strip_direction"
+    CAMERA_POSITION = "camera_position"
+    CONFIGURED_STRINGS = "configured_strings"
+
+
+class Control(StrEnum):
+    """A configuration or diagnostic control that shared code names."""
+
+    POWER_ON_BEHAVIOUR = "power_on_behaviour"
+    GRADUAL = "gradual"
+    CURRENT_LIMIT = "current_limit"
+    STRIP_DIRECTION = "strip_direction"
+    CAMERA_POSITION = "camera_position"
+    CAMERA_STATUS = "camera_status"
+    LIGHT_COUNT = "light_count"
+    CONFIGURED_STRINGS = "configured_strings"
+
+
+type RegisterName = str  # a setting the lamp keeps, written and read back by the same code
+type ControlName = str  # an entity's translation key and unique-ID suffix
+
+
+@dataclass(frozen=True)
+class SwitchSpec:
+    register: RegisterName
+    visible_default: bool = True
+    reported_in: ReadName | None = None  # None: the reply of the same name
+    registered_as: str | None = None  # the entity's lasting ID, where it is not the control's name
+
+    @property
+    def read(self) -> ReadName:
+        return self.reported_in or self.register
+
+
+@dataclass(frozen=True)
+class SelectSpec:
+    register: RegisterName
+    options: tuple[tuple[str, int], ...]
+    _: KW_ONLY
+    visible_default: bool = True
+    enabled_default: bool = True
+    reported_in: ReadName | None = None  # None: the reply of the same name
+
+    @property
+    def read(self) -> ReadName:
+        return self.reported_in or self.register
+
+
+@dataclass(frozen=True)
+class SensorSpec:
+    read: ReadName
+    options: tuple[str, ...]
+    state: Callable[[object], str | None] | None = None  # the option a value stands for, where it is not one itself
+    attributes: Callable[[object], Mapping[str, object] | None] | None = None
+
+
+@dataclass(frozen=True)
+class NumberSpec:
+    read: ReadName
+    _: KW_ONLY
+    visible_default: bool = True
+    enabled_default: bool = False
+    register: RegisterName | None = None
+    bounds: tuple[int, int] | None = None
+
+
+@dataclass(frozen=True)
+class LevelSwitchSpec:
+    """A switch and its level, in one setting that takes `enabled` and `level`."""
+
+    read: ReadName
+    enabled_field: str
+    level_field: str
+    bounds: tuple[int, int]
+
+
+type ControlSpec = SwitchSpec | SelectSpec | SensorSpec | NumberSpec | LevelSwitchSpec
+
+_POWER_ON_OFF = 2
+
+INSTALLATION_DIAGRAMS = SelectSpec(
+    Register.STRIP_DIRECTION,
+    (("diagram_1", 3), ("diagram_2", 4), ("diagram_3", 2), ("diagram_4", 5)),
+    enabled_default=False,
+)
+
+CONTROL_SPECS: Mapping[ControlName, ControlSpec] = MappingProxyType(
+    {
+        Control.POWER_ON_BEHAVIOUR: SelectSpec(
+            Register.POWER_ON_BEHAVIOUR,
+            (("previous", 0), ("on", 1), ("off", _POWER_ON_OFF)),
+            visible_default=False,
+        ),
+        Control.GRADUAL: SwitchSpec(Register.GRADUAL),
+        Control.CURRENT_LIMIT: SwitchSpec(Register.CURRENT_LIMIT),
+        Control.CAMERA_POSITION: SelectSpec(
+            Register.CAMERA_POSITION,
+            (("top", 0), ("bottom", 1)),
+            enabled_default=False,
+        ),
+        Control.CAMERA_STATUS: SensorSpec(
+            Read.CAMERA_STATUS,
+            ("absent", "healthy", "incompatible", "unknown"),
+        ),
+        Control.LIGHT_COUNT: NumberSpec(Read.PHYSICAL_IC_COUNT, enabled_default=False),
+        Control.CONFIGURED_STRINGS: SelectSpec(
+            Register.CONFIGURED_STRINGS, tuple((str(count), count) for count in range(1, 10))
+        ),
+    }
+)
+
+
+DISPLAY_SETTING_READS = frozenset(
+    {
+        Read.WHITE_BALANCE,
+        Read.BLANK_SCREEN,
+        Read.BLACK_BORDER,
+        Read.WHOLE_RELATIVE_BRIGHTNESS,
+    }
+)
+VIDEO_SETTING_READS = {
+    VideoSetting.WHITE_BALANCE: Read.WHITE_BALANCE,
+    VideoSetting.RELATIVE_BRIGHTNESS: Read.RELATIVE_BRIGHTNESS,
+    VideoSetting.BLANK_SCREEN: Read.BLANK_SCREEN,
+    VideoSetting.WHOLE_RELATIVE_BRIGHTNESS: Read.WHOLE_RELATIVE_BRIGHTNESS,
+    VideoSetting.BLACK_BORDER: Read.BLACK_BORDER,
+}
+
+
+ACK: Literal["ack"] = "ack"
+# What confirms a capability: an acknowledged write (write-only capabilities), or a fresh reply to a read.
+type Evidence = Literal["ack"] | ReadName
+
+# How a standard lamp confirms each capability; a model names only where it differs.
+STANDARD_CONFIRM: Mapping[Capability, Evidence] = MappingProxyType(
+    {
+        Capability.POWER: Read.POWER,
+        Capability.BRIGHTNESS: Read.BRIGHTNESS,
+        # Whole-strip colour trusts the ACK: page reads cost a second per change; the poll re-reads them.
+        Capability.RGB: ACK,
+        Capability.COLOUR_TEMP: ACK,
+        Capability.SEGMENT_RGB: Read.SEGMENTS,
+        Capability.SEGMENT_BRIGHTNESS: Read.SEGMENTS,
+        Capability.SEGMENT_COLOUR_TEMP: Read.SEGMENTS,
+        Capability.SCENE: Read.COLOUR_MODE,
+        Capability.MUSIC: Read.COLOUR_MODE,
+        Capability.VIDEO: Read.COLOUR_MODE,
+    }
+)
+
+
+@dataclass(frozen=True)
+class Writers:
+    """Writers selected by the resolved product."""
+
+    power: Callable[[bool], bytes] = standard_commands.power
+    brightness: Callable[[int], bytes] = standard_commands.brightness
+    music_selector: Callable[..., bytes] = standard_commands.music_selector
+    part_enable: Callable[[int, bool], bytes] = parts.enable
+    part_mask: Callable[[int], bytes] | None = None
+
+
+@dataclass(frozen=True)
+class StandardCommands:
+    """Command axis: the standard "33" frame and its selectors."""
+
+    kelvin: KelvinRange
+    brightness: Callable[[int], int] = brightness_percent  # a percentage to what the frame carries
+    writers: Writers = Writers()
+    kelvin_direct_rgb: Rgb = RGB_WHITE
+    brightness_groups: tuple[tuple[int, ...], ...] = ()  # selecting one section dims its entire group
+    kelvin_groups: tuple[tuple[int, ...], ...] = ()
+
+
+_PART_MASK_WIDTH = 8
+
+
+class _SwitchPosition(Protocol):
+    @property
+    def enable(self) -> int: ...
+
+
+def part_mask_bits(parts: tuple[_SwitchPosition, ...]) -> int:
+    indices = [part.enable for part in parts]
+    if not indices or len(set(indices)) != len(indices) or any(not 0 <= index < _PART_MASK_WIDTH for index in indices):
+        raise ValueError("combined parts need distinct bit positions in one byte")
+    return sum(1 << index for index in indices)
+
+
+@dataclass(frozen=True)
+class VideoMode:
+    slug: str
+    source: int  # what the lamp's camera picture is treated as
+
+
+MOVIE = VideoMode("movie", standard_commands.Selectors.VideoSource.movie)
+GAME = VideoMode("game", standard_commands.Selectors.VideoSource.game)
+
+
+VIDEO_START = 50  # the reference's saturation, softness and brightness before a lamp reports its own
+
+
+@dataclass(frozen=True)
+class VideoSettings:
+    """What a video mode command carries besides its source: the reference's values until the lamp reports its own."""
+
+    whole_screen: bool | int = False  # a number only where the lamp reported something other than 0 or 1
+    saturation: int = VIDEO_START
+    sound_effects: bool = False
+    softness: int = VIDEO_START
+    brightness: int = VIDEO_START
+
+
+@dataclass(frozen=True)
+class BlankScreenPolicy:
+    """When the lamp treats the screen as blank: by low brightness (1) or a single tone (2), each after its delay."""
+
+    detection: int
+    low_brightness_seconds: int
+    same_tone_seconds: int
+
+
+class BlankScreenTimerChoices(NamedTuple):
+    """Delays offered for explicit edits, in seconds; not limits on register values."""
+
+    low_brightness: tuple[int, ...] = (*range(5, 60), *range(60, 301, 60))
+    same_tone: tuple[int, ...] = tuple(range(120, 1801, 60))
+
+
+class WhiteBalanceGains(NamedTuple):
+    """One position on a camera lamp's cool-to-warm white-balance calibration scale."""
+
+    red: int
+    blue: int
+
+
+__all__ = [
+    "ACK",
+    "BACKLIGHT_PALETTE",
+    "BLOOM",
+    "BLUE",
+    "BULB_RIBBON",
+    "COLOUR_SEGMENTS",
+    "CONTROL_SPECS",
+    "COUNT_READS",
+    "CYAN",
+    "DEFAULT_BLANK_LAYER",
+    "DISPLAY_SETTING_READS",
+    "DYNAMIC_AND_SOFT",
+    "EARLY_COMMANDS",
+    "EARLY_STRIP_FOUR_COLOURS",
+    "EARLY_STRIP_PALETTE",
+    "ENERGETIC_WITH_PALETTE",
+    "FLOOR_LAMP_PALETTE",
+    "GAME",
+    "GREEN",
+    "IDENTITY_READS",
+    "INDIVIDUAL_SWITCHES",
+    "INSTALLATION_DIAGRAMS",
+    "MASKED_MUSIC_MODES",
+    "MOVIE",
+    "MUSIC_PALETTE",
+    "MUSIC_PALETTE_MAX",
+    "NATIVE_BODY_SUBTYPE",
+    "NO_COLOUR",
+    "ORANGE",
+    "PALETTE_BLINKING",
+    "PALETTE_CHASE",
+    "PALETTE_FADE",
+    "PALETTE_FLOW",
+    "PALETTE_JUMPING",
+    "PALETTE_MARQUEE",
+    "PALETTE_STREAM",
+    "PLAIN_MUSIC_MODES",
+    "RED",
+    "SHINY",
+    "STANDARD_CONFIRM",
+    "STANDARD_MUSIC_MODES",
+    "STANDARD_PALETTE",
+    "STRIP_NON_MUSIC_FAMILIES",
+    "VERSION_READS",
+    "VIOLET",
+    "WHOLE_BASIC_PALETTE",
+    "WHOLE_LIGHT_PALETTE",
+    "YELLOW",
+    "BarMask",
+    "BlankScreenTimerChoices",
+    "Capability",
+    "Clock",
+    "ConnectRead",
+    "Control",
+    "ControlName",
+    "ControlSpec",
+    "CountedPaletteMusic",
+    "EarlyMusicCode",
+    "EffectKind",
+    "EffectName",
+    "EffectRoute",
+    "Evidence",
+    "FloorMusicCode",
+    "Geometry",
+    "KelvinRange",
+    "LayeredAreaSpec",
+    "LayeredMovementSpec",
+    "LayeredPreset",
+    "LayeredReply",
+    "Music",
+    "MusicCode",
+    "MusicMode",
+    "MusicParameterSpec",
+    "MusicPreset",
+    "NativeEffects",
+    "NativeFamily",
+    "NativePreset",
+    "NumberSpec",
+    "OwnPaletteFamily",
+    "Pacing",
+    "PaintSpec",
+    "PaintStyle",
+    "PaletteDesign",
+    "PaletteFamily",
+    "PaletteSpec",
+    "PaletteSubstyle",
+    "PolledRead",
+    "ProtocolConflictError",
+    "ProtocolId",
+    "QuantitySelection",
+    "RandomSelection",
+    "Read",
+    "ReadName",
+    "Register",
+    "RegisterName",
+    "Scenes",
+    "SectionLayout",
+    "SelectSpec",
+    "SensorSpec",
+    "SeparationGradient",
+    "StandardCommands",
+    "Start",
+    "StaticColour",
+    "SwitchSpec",
+    "Transfer",
+    "VideoSetting",
+    "VideoSettings",
+    "WhiteBalanceGains",
+    "Writers",
+    "brightness_block",
+    "bulb_spin_layers",
+    "capped_day_and_night",
+    "capped_piano_keys",
+    "counted_palette",
+    "day_and_night_by_speed",
+    "described_music",
+    "every_colour_inline",
+    "exactly",
+    "flagged",
+    "fountain",
+    "hopping",
+    "normal_layers",
+    "on_pages",
+    "on_pages_unless_early",
+    "or_as_tint",
+    "panel_effect",
+    "preset_layer",
+    "replace",
+    "rgbic_layers",
+    "rgbic_layers_with_variants",
+    "scaled_day_and_night",
+    "scaled_piano_keys",
+    "send_masked_sections",
+    "send_sections",
+    "send_whole",
+    "send_whole_early",
+    "send_whole_tinted",
+    "sensitivity_alone",
+    "separation",
+    "signed",
+    "single_music",
+    "style_and_sensitivity",
+    "style_by_code",
+    "style_by_flag",
+    "styled_music",
+    "swatch_as_white",
+    "swatch_with_temperature",
+    "white_by_bar",
+    "whole",
+    "whole_unless_early",
+]

@@ -1,0 +1,193 @@
+"""Build effect uploads and playback commands."""
+
+from __future__ import annotations
+
+from functools import partial
+from typing import Any
+
+from ...models.catalogue import Scene, SceneType
+from ...models.lamp_presets import StoredScene
+from ...models.product import Resolved
+from ...models.vocab import (
+    EffectKind,
+    EffectName,
+    EffectRoute,
+    NativeFamily,
+    Start,
+)
+from ...protocol.transport import Transfer, Upload, fragment_byte_indexed, fragment_word_indexed
+from ...protocol.writers import (
+    effect_bodies,
+    standard_commands,
+)
+from .requests import AuthoredUpload, LayeredEffect, NativeEffect, PaintDiy, PaletteDiy, Uploaded
+
+_FRAGMENTS = {Transfer.WORD_INDEX: fragment_word_indexed, Transfer.BYTE_INDEX: fragment_byte_indexed}
+
+
+def _authored(m: Resolved, intent: AuthoredUpload) -> list[bytes]:
+    route = m.effects[intent.kind]
+    if (
+        route.editor is None
+        or (route.destination_range is None and route.fixed_code is None)
+        or route.transfer not in _FRAGMENTS
+    ):
+        raise ValueError("unsupported authored upload")
+    return [
+        *_FRAGMENTS[route.transfer](route.editor.subtype, intent.payload),
+        _start(route, intent),
+    ]
+
+
+def _uploaded(m: Resolved, intent: PaintDiy | PaletteDiy | LayeredEffect) -> list[bytes]:
+    """An uploaded effect through the lamp's route for its kind: its body, then what starts it."""
+    match intent:
+        case PaintDiy(effect, speed, level, background, groups):
+            route = m.effects[EffectKind.PAINTED]
+            if m.paint is not None and m.paint.body is not None:
+                painted = m.paint.body(effect, speed, level, background, groups)
+                return [
+                    *_FRAGMENTS[route.transfer](effect_bodies.Subtype.native_layers, painted),
+                    _start(route, intent),
+                ]
+            route = _transferred(m, EffectKind.PAINTED, Transfer.BYTE_INDEX)
+            return [*effect_bodies.paint_diy(effect, speed, level, background, groups), _start(route, intent)]
+        case PaletteDiy(pairs, speed, palette, combined):
+            route = m.effects[EffectKind.PALETTE_COMBINED if combined else EffectKind.PALETTE]
+            if m.palette is None or m.palette.own_body(pairs) is not (intent.own_body is not None):
+                raise ValueError("palette settings do not match this controller")
+            if intent.own_body is not None:
+                return [*fragment_byte_indexed(m.palette.own_subtype, intent.own_body), _start(route, intent)]
+            minimum, maximum = m.palette.colour_bounds(pairs)
+            if not minimum <= len(palette) <= maximum:
+                raise ValueError(f"palette must contain {minimum} to {maximum} colours")
+            upload = _PALETTE_UPLOADS[route.transfer]
+            if route.upload_destination:
+                upload = partial(effect_bodies.early_palette_diy, slot=_start_code(route, intent))
+            return [*upload(pairs, speed, palette, combined=combined), _start(route, intent)]
+    route = _transferred(m, EffectKind.LAYERED, Transfer.BYTE_INDEX)
+    geometry = None
+    if not intent.scene and m.geometry.fit_layered and m.lights is not None:
+        geometry = effect_bodies.SceneGeometry(m.lights)
+    return [*effect_bodies.layered_effect(intent.layers, geometry), _start(route, intent)]
+
+
+_PALETTE_UPLOADS = {Transfer.BYTE_INDEX: effect_bodies.palette_diy, Transfer.EARLY: effect_bodies.early_palette_diy}
+
+
+def _transferred(m: Resolved, kind: EffectName, transfer: Transfer) -> EffectRoute:
+    """The lamp's route for a kind whose only writer uses this transfer."""
+    route = m.effects[kind]
+    if route.transfer is not transfer:
+        raise ValueError(f"{kind.replace('_', ' ')} effects have no {route.transfer} writer")
+    return route
+
+
+def _start(route: EffectRoute, intent: Uploaded) -> bytes:
+    code = _start_code(route, intent)
+    return (
+        standard_commands.diy_selector(code)
+        if _start_mode(route, intent) is Start.DIY
+        else standard_commands.scene_selector(code)
+    )
+
+
+def _start_mode(route: EffectRoute, intent: Uploaded) -> Start:
+    return Start.SCENE if isinstance(intent, LayeredEffect) and intent.scene else route.start
+
+
+def _start_code(route: EffectRoute, intent: Uploaded) -> int:
+    """Catalogue scene selectors do not apply to authored uploads."""
+    if isinstance(intent, LayeredEffect) and intent.scene:
+        return intent.code
+    if route.fixed_code is not None:
+        return route.fixed_code
+    if route.destination_range is not None:
+        return route.destination(intent.code)
+    return intent.code
+
+
+def _scene(m: Resolved, key: str, speed_option: int | None = None, body: bytes | None = None) -> list[bytes]:
+    scene, upload = scene_upload(m, key, speed_option, body)
+    return [*(upload.frames if upload else ()), standard_commands.scene_selector(scene.code)]
+
+
+def scene_upload(
+    m: Resolved, key: str, speed_option: int | None = None, body: bytes | None = None
+) -> tuple[Scene, Upload | None]:
+    """The lamp's scene and what it uploads before its selector."""
+    assert m.scenes is not None
+    scene = m.scenes.by_name.get(key)
+    if scene is None:
+        raise ValueError(f"{m.sku} has no scene {key!r}")
+    if not m.scenes.accepts(scene):
+        raise ValueError(f"{m.sku} scene {key!r} needs a scene format this lamp lacks")
+    upload: Upload | None = None
+    param = b"" if m.scenes.by_selector(scene) else (body or scene.param)
+    if speed_option is not None and not scene.accepts_speed(speed_option):
+        raise ValueError(f"{m.sku} scene {key!r} has no speed option {speed_option}")
+    speed = scene.speed_default if speed_option is None else speed_option
+    if param and scene.scene_type in {SceneType.LAYERED, SceneType.COMPOSE}:
+        layer_speed = None if body is not None and speed_option is None else speed
+        composed = scene.scene_type is SceneType.COMPOSE
+        if composed and m.scenes.compose:
+            upload = m.scenes.compose(param, scene.speed_pages, layer_speed)
+        else:
+            upload = effect_bodies.layered_scene(param, scene.speed_pages, layer_speed, compose=composed)
+    elif param and scene.scene_type is SceneType.NATIVE:
+        family = m.native_families.get(scene.native_family) if scene.native_family is not None else None
+        if family is not None:
+            param = family.from_catalogue(param)
+        option: Any = speed_option if scene.speed_range else None
+        if scene.native_speeds and speed is not None:
+            option = scene.native_speeds[speed]
+        if option is not None:
+            set_speeds = m.scenes.native_speeds or (family.set_speeds if family else None)
+            if set_speeds is None:
+                raise ValueError("this scene's speeds have no writer on this identity")
+            param = set_speeds(param, option)
+        if m.scenes.native_upload is not None:
+            upload = m.scenes.native_upload(param)
+        else:
+            if family is None:
+                raise ValueError("native scene has no family route on this identity")
+            upload = _native_upload(family, family.rewrite_scene(param) if family.rewrite_scene else param)
+    elif param and scene.scene_type is SceneType.PALETTE:
+        upload = effect_bodies.palette_scene(param)
+    elif param and scene.scene_type is SceneType.GRAFFITI:
+        upload = effect_bodies.graffiti_scene(param)
+    elif param:
+        raise ValueError(f"scene type {scene.scene_type} has no writer")
+    return scene, upload
+
+
+def preset_scene(m: Resolved, key: str) -> StoredScene:
+    """A catalogue scene as the lamp's own button keeps it: at its default speed, without music."""
+    scene, upload = scene_upload(m, key)
+    return StoredScene(scene.code, upload)
+
+
+def _native(m: Resolved, intent: NativeEffect) -> list[bytes]:
+    family = m.native_families.get(intent.family)
+    if family is None:
+        raise ValueError(f"{m.sku} with this identity has no native family {intent.family}")
+    if intent.body.kind != family.body:
+        raise ValueError("native body does not match its family")
+    if intent.scene:
+        route = EffectRoute(family.transfer, Start.SCENE)
+    elif intent.spatial:
+        route = m.effects[EffectKind.SPATIAL]
+    else:
+        route = m.effects[family.body]
+    encoded = intent.body.upload()
+    if intent.speeds:
+        if family.set_speeds is None:
+            raise ValueError("this family's speeds have no writer")
+        encoded = family.set_speeds(encoded, intent.speeds)
+    return [*_native_upload(family, encoded).frames, _start(route, intent)]
+
+
+def _native_upload(family: NativeFamily, body: bytes) -> Upload:
+    if family.transfer is Transfer.EARLY:
+        raise ValueError("native body has no writer for this transfer")
+    return Upload(family.subtype, body, family.transfer)

@@ -1,0 +1,42 @@
+"""H705A permanent outdoor lights."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+
+from .. import outdoor_lights
+from ..identity import product_identity
+from ..product import Declaration, Operations, Reports, Specification, Unit
+from ..vocab import StaticColour, on_pages, or_as_tint, send_sections
+from .installation import REFRESH_INSTALLATION
+
+identity = product_identity(query="physical_ic_count", protocols=("1/1", "1/2"))
+
+
+def describe(unit: Unit, spec: Specification, via: Operations, read: Reports) -> Iterator[Declaration]:
+    colour = StaticColour(send_sections, on_pages, or_as_tint)
+    if unit.protocol == "1/2":
+        installation = via.strings(range(1, 10), bulbs=12, nominal=36, physical_limit=224)
+        yield spec.settings(installation)
+        lights = installation.lights
+    else:
+        lights = read.installed_lights(nominal=36, maximum=108, physical_limit=224)
+    white = via.kelvin(2000, 9000)
+
+    yield spec.layout(lights=lights)
+    yield spec.light(power=via.power, brightness=via.percent, rgb=colour, white=white)
+    yield spec.sections(
+        lights.groups(4, limit=56, round_up=False), rgb=colour, white=white, brightness=via.relative_level
+    )
+    yield spec.settings(via.gradual)
+    if unit.protocol == "1/1":
+        yield spec.actions(REFRESH_INSTALLATION)
+        yield spec.reports(read.light_count)
+    yield spec.scenes(unit.menu.scenes, via.select_or_upload)
+    yield spec.music(outdoor_lights.MUSIC, sensitivity=(0, 99))
+    yield spec.design(unit.menu.palettes(outdoor_lights.PALETTE, combined=True), via.upload_then_start)
+    if lights.count is not None:
+        yield spec.design(unit.menu.paint(lights), via.upload_then_start)
+    yield spec.design(unit.menu.layers(outdoor_lights.LAYERED_PRESETS), via.fixed_workshop_then_start)
+
+    yield spec.reports(read.mode, read.sections(4, minimum_lights=4))

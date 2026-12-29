@@ -1,0 +1,16 @@
+"""Whether brightness stays as set or the lamp adapts it."""
+
+from __future__ import annotations
+
+from functools import partial
+
+from ...protocol.writers import standard_commands
+from ..product import Setting
+from ..vocab import SelectSpec
+
+BRIGHTNESS_MODE = Setting(
+    "brightness_mode",
+    writer=partial(standard_commands.flag, "brightness_mode"),
+    spec=SelectSpec("brightness_mode", (("fixed", 1), ("smart", 2))),
+    trusts_ack=True,
+)
