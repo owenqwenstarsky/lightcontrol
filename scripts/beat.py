@@ -9,6 +9,8 @@
 
 It needs the REST API running (`lightcontrol serve`). Ctrl+C stops early. Either way the light then goes back to how
 it was.
+
+The API itself uses `--analyse` and `--clock`, which leave lights alone, for timed shows.
 """
 
 from __future__ import annotations
@@ -45,6 +47,8 @@ HOP = 512
 FRAME_RATE = RATE / HOP
 BANDS = 128  # of pitch
 TEMPO_FRAMES = int(8 * FRAME_RATE)  # the tempo is judged from eight seconds at a time
+TELL_EVERY = 0.25  # seconds between saying where the song is
+PEAK_RATE = 100  # loudnesses a second in an analysis, for drawing the song
 CHUNK = 128  # frames to work on at once, few enough to stay in a small processor's cache
 
 type Request = tuple[str, dict[str, Any] | None]  # a path below /lights/{light}, and a body
@@ -252,6 +256,19 @@ def find_beats(samples: Any, rate: int) -> list[float]:
     return [max(0.0, float(frame) / FRAME_RATE - DETECTED_LATE) for frame in track(strength, beat_length(strength))]
 
 
+def analyse(samples: Any, rate: int) -> dict[str, Any]:
+    """What an editor needs to draw a song: its length and beats in seconds, and how loud it is, from 0 to 100."""
+    import numpy as np
+
+    starts = np.arange(0, len(samples), rate / PEAK_RATE).astype(int)
+    peaks = np.maximum.reduceat(np.abs(samples).max(axis=1), starts)
+    return {
+        "duration": len(samples) / rate,
+        "beats": [round(beat, 3) for beat in find_beats(samples, rate)],
+        "peaks": np.round(peaks / max(float(peaks.max()), 1e-9) * 100).astype(int).tolist(),
+    }
+
+
 # Finding the beat. This does what librosa's `beat_track` does, which follows Ellis, "Beat Tracking by Dynamic
 # Programming" (2007). librosa itself compiles code each time it starts, which takes a Raspberry Pi far longer than the
 # work does.
@@ -401,6 +418,9 @@ class Player:
     def __exit__(self, *_: object) -> None:
         self._stream.close()
 
+    def started(self) -> bool:
+        return self._heard is not None
+
     def position(self) -> float:
         if self._heard is None:
             return 0.0
@@ -409,6 +429,25 @@ class Player:
 
     def playing(self) -> bool:
         return self._stream.active
+
+
+def open_player(samples: Any, rate: int, args: argparse.Namespace) -> Player:
+    player = Player(samples, rate, args.volume)
+    if args.volume_from_stdin:
+        # Unbuffered, because Python can crash on exit while a thread is waiting for the buffered `sys.stdin`.
+        lines = open(0, "rb", buffering=0, closefd=False)  # noqa: SIM115
+        threading.Thread(target=follow_volume, args=(player, lines), daemon=True).start()
+    return player
+
+
+def tell_time(player: Player, sleep: Callable[[float], None] = time.sleep) -> None:
+    """Print which moment of the song is being heard, in seconds, until it ends."""
+    while player.playing():
+        if player.started():
+            print(f"At {player.position():.3f}", flush=True)
+            sleep(TELL_EVERY)
+        else:
+            sleep(0.01)
 
 
 def follow_volume(player: Player, lines: Iterable[bytes]) -> None:
@@ -446,6 +485,13 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="allow more than three flashes a second, which can trigger seizures in some people",
     )
+    alone = parser.add_mutually_exclusive_group()
+    alone.add_argument(
+        "--analyse", action="store_true", help="only print the song's length, beats and loudness, as JSON"
+    )
+    alone.add_argument(
+        "--clock", action="store_true", help="only play the song, printing where it is several times a second"
+    )
     parser.add_argument("--url", default="http://127.0.0.1:8000", help="where the API is (default %(default)s)")
     args = parser.parse_args(argv)
     if args.dim >= args.bright:
@@ -456,6 +502,16 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def run(args: argparse.Namespace) -> None:
     if not args.song.is_file():
         raise Problem(f"there is no file {args.song}")
+    if args.analyse:
+        print(json.dumps(analyse(*load(args.song))))
+        return
+    if args.clock:
+        check_sound()
+        player = open_player(*load(args.song), args)
+        print(f"Playing {args.song.name}. Ctrl+C stops.", flush=True)
+        with player:
+            tell_time(player)
+        return
     min_gap = SAFE_GAP
     if args.no_flash_limit:
         min_gap = FASTEST_GAP
@@ -476,11 +532,7 @@ def run(args: argparse.Namespace) -> None:
         beats = thin(find_beats(samples, rate), min_gap)
         if not beats:
             raise Problem(f"could not find a beat in {args.song.name}")
-        player = Player(samples, rate, args.volume)
-        if args.volume_from_stdin:
-            # Unbuffered, because Python can crash on exit while a thread is waiting for the buffered `sys.stdin`.
-            lines = open(0, "rb", buffering=0, closefd=False)  # noqa: SIM115
-            threading.Thread(target=follow_volume, args=(player, lines), daemon=True).start()
+        player = open_player(samples, rate, args)
         api.request("POST", light, {"brightness": args.dim})  # also reconnects the light, so the first beat is on time
         print(f"Playing {args.song.name}. Ctrl+C stops.")
         with player:

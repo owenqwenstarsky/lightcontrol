@@ -22,6 +22,49 @@ _RETRY = 0.5
 _OVERDUE = 0.4  # seconds after which a colour goes first however dark it is, or constant movement could hold it up
 
 
+class Canvas:
+    """What each segment shows and what it should show, and so which colour to send next."""
+
+    def __init__(self, count: int) -> None:
+        self.wanted: list[_Rgb] | None = None
+        self.shown: list[_Rgb | None] = [None] * count
+        self._waiting = [0.0] * count  # since when each segment has not been as wanted
+
+    def want(self, colors: Sequence[_Rgb]) -> None:
+        now = time.monotonic()
+        for at, color in enumerate(colors):
+            if self.wanted is None or self.wanted[at] == self.shown[at] != color:  # it was right until now
+                self._waiting[at] = now
+        self.wanted = list(colors)
+
+    def forget(self) -> None:
+        """Something else may have drawn over it."""
+        self.shown = [None] * len(self.shown)
+
+    def next(self) -> _Rgb | None:
+        """The colour to send now, if any segment waits for one."""
+        if self.wanted is None:
+            return None
+        wanted = self.wanted
+        waiting = [at for at, color in enumerate(wanted) if color != self.shown[at]]
+        if not waiting:
+            return None
+        overdue = time.monotonic() - _OVERDUE
+        late = [at for at in waiting if self._waiting[at] < overdue]
+        if late:
+            return wanted[min(late, key=lambda at: self._waiting[at])]
+        return wanted[min(waiting, key=lambda at: (-sum(wanted[at]), self._waiting[at]))]
+
+    def send(self, color: _Rgb) -> list[int]:
+        """The numbers of the segments to give this colour, which count as showing it from now on."""
+        assert self.wanted is not None
+        # Every segment of this colour goes along, since a longer list takes no longer.
+        places = [at for at, each in enumerate(self.wanted) if each == color]
+        for at in places:
+            self.shown[at] = color
+        return [at + 1 for at in places]
+
+
 class Live:
     """A colour for every segment, changed as fast as the light can follow. Get one from `Light.live()`.
 
@@ -33,10 +76,8 @@ class Live:
     def __init__(self, light: Light) -> None:
         self._light = light
         self._before: LightState | None = None
-        self._wanted: list[_Rgb] | None = None
-        self._shown: list[_Rgb | None] = []
-        self._waiting: list[float] = []  # since when each segment has not been as wanted
-        self._changes = 0  # what `Light._changes` was when `_shown` was true
+        self._canvas = Canvas(0)
+        self._changes = 0  # what `Light._changes` was when the canvas was true
         self._news = asyncio.Event()
         self._closing = False
         self._task: asyncio.Task[None] | None = None
@@ -66,8 +107,7 @@ class Live:
         except LightError:
             await self.stop()
             raise
-        self._shown = [None] * light.segment_count
-        self._waiting = [0.0] * light.segment_count
+        self._canvas = Canvas(light.segment_count)
         self._changes = light._changes
         self._task = asyncio.create_task(self._run())
 
@@ -85,29 +125,15 @@ class Live:
         """One colour for each segment. Returns at once. Raises if the light could not be reached since the last call;
         it keeps trying meanwhile."""
         wanted = [parse_color(color) for color in colors]
-        if len(wanted) != len(self._shown):
-            raise InvalidRequestError(f"give {len(self._shown)} colours, one for each segment, not {len(wanted)}")
-        now = time.monotonic()
-        for at, color in enumerate(wanted):
-            if self._wanted is None or self._wanted[at] == self._shown[at] != color:  # it was right until now
-                self._waiting[at] = now
-        self._wanted = wanted
+        if len(wanted) != len(self._canvas.shown):
+            raise InvalidRequestError(
+                f"give {len(self._canvas.shown)} colours, one for each segment, not {len(wanted)}"
+            )
+        self._canvas.want(wanted)
         self._news.set()
         error, self._error = self._error, None
         if error is not None:
             raise error
-
-    def _next(self) -> _Rgb | None:
-        """The colour to send now, if any segment waits for one."""
-        assert self._wanted is not None
-        waiting = [at for at, color in enumerate(self._wanted) if color != self._shown[at]]
-        if not waiting:
-            return None
-        overdue = time.monotonic() - _OVERDUE
-        late = [at for at in waiting if self._waiting[at] < overdue]
-        if late:
-            return self._wanted[min(late, key=lambda at: self._waiting[at])]
-        return self._wanted[min(waiting, key=lambda at: (-sum(self._wanted[at]), self._waiting[at]))]
 
     async def _run(self) -> None:
         repeated = 0
@@ -116,31 +142,26 @@ class Live:
             self._news.clear()
             if self._light._changes != self._changes:  # something else drew over it
                 self._changes = self._light._changes
-                self._shown = [None] * len(self._shown)
-            color = None if self._wanted is None else self._next()
+                self._canvas.forget()
+            color = self._canvas.next()
             if color is None:
                 try:
                     async with asyncio.timeout(pause):
                         await self._news.wait()
                     continue
                 except TimeoutError:
-                    if self._wanted is None:
+                    if self._canvas.wanted is None:
                         continue
                 # Say one of the colours again. That also mends whatever the light may have missed.
-                colors = list(dict.fromkeys(self._wanted))
+                colors = list(dict.fromkeys(self._canvas.wanted))
                 repeated += 1
                 color = colors[repeated % len(colors)]
             await self._send(color)
 
     async def _send(self, color: _Rgb) -> None:
-        assert self._wanted is not None
-        # Every segment of this colour goes along, since a longer list takes no longer.
-        places = [at for at, each in enumerate(self._wanted) if each == color]
-        for at in places:
-            self._shown[at] = color
         try:
-            await self._light._send_live([at + 1 for at in places], color)
+            await self._light._send_live(self._canvas.send(color), color)
         except LightError as err:
             self._error = err
-            self._shown = [None] * len(self._shown)
+            self._canvas.forget()
             await asyncio.sleep(_RETRY)

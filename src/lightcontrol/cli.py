@@ -39,12 +39,13 @@ def _own_address() -> str | None:
 
 
 class _Quieter(logging.Filter):
-    """Leaves out the many live pictures of a game, which would bury everything else the server says."""
+    """Leaves out the many live pictures of a game and the many times that a song being edited says where it is, which
+    would bury everything else the server says."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         match record.args:
             case (_, "POST", str(path), _, int(status)):
-                return status >= 400 or not path.endswith("/live")
+                return status >= 400 or not path.endswith(("/live", "/show/preview"))
         return True
 
 
@@ -93,7 +94,7 @@ def main(argv: list[str] | None = None) -> int:
         help="seconds to stay connected to an unused light; longer responds faster but keeps the Govee app out",
     )
 
-    serve.add_argument("--songs", default="songs", help="folder of music to play to the beat (default: ./%(default)s)")
+    serve.add_argument("--songs", default="songs", help="folder of music to play (default: ./%(default)s)")
 
     args = parser.parse_args(argv)
     if args.command == "scan":

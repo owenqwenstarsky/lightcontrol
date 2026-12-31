@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib.util
+import json
 import sys
 from itertools import pairwise
 from pathlib import Path
@@ -315,3 +316,54 @@ def test_arguments(capsys) -> None:
     ):
         with pytest.raises(SystemExit):
             beat.arguments(["song.mp3", *bad])
+
+
+# Alone, for timed shows
+
+
+def test_an_analysis_has_what_an_editor_draws() -> None:
+    samples = np.zeros((2205, 2), dtype="float32")  # a tenth of a second
+    samples[441:661, 1] = -0.5
+    samples[1764:, 0] = 0.25
+    found = beat.analyse(samples, 22050)
+    assert found["duration"] == 0.1 and all(0 <= each <= 0.1 for each in found["beats"])
+    assert found["peaks"] == [0, 0, 100, 0, 0, 0, 0, 0, 50, 50]
+    assert beat.analyse(np.zeros((100, 1), dtype="float32"), 22050)["peaks"] == [0]
+
+
+def test_analysing_prints_only_json(tmp_path, monkeypatch, capsys) -> None:
+    (tmp_path / "song.mp3").touch()
+    monkeypatch.setattr(beat, "load", lambda _path: (np.zeros((100, 1), dtype="float32"), 100))
+    beat.run(beat.arguments([str(tmp_path / "song.mp3"), "--analyse"]))
+    assert json.loads(capsys.readouterr().out) == {"duration": 1.0, "beats": [], "peaks": [0] * 100}
+
+
+def test_a_song_alone_says_where_it_is_and_needs_no_light(tmp_path, monkeypatch, capsys) -> None:
+    (tmp_path / "song.mp3").touch()
+    now = [0.0]
+
+    class FakePlayer:
+        volume = 100
+        started = staticmethod(lambda: now[0] > 0.02)  # sound cards take a moment
+        playing = staticmethod(lambda: now[0] < 0.6)
+        position = staticmethod(lambda: now[0] - 0.1)
+        __enter__ = __exit__ = lambda self, *_: self
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    monkeypatch.setattr(beat, "check_sound", lambda: None)
+    monkeypatch.setattr(beat, "load", lambda _path: (None, 100))
+    monkeypatch.setattr(beat, "Player", lambda *_: FakePlayer())
+    tell = beat.tell_time
+    monkeypatch.setattr(beat, "tell_time", lambda player: tell(player, sleep))
+    beat.run(beat.arguments([str(tmp_path / "song.mp3"), "--clock"]))
+    first, *told = capsys.readouterr().out.splitlines()
+    assert first.startswith("Playing song.mp3")
+    times = [float(line.removeprefix("At ")) for line in told]
+    assert times == pytest.approx([-0.07, 0.18, 0.43])
+
+
+def test_only_one_way_to_be_alone() -> None:
+    with pytest.raises(SystemExit):
+        beat.arguments(["song.mp3", "--clock", "--analyse"])

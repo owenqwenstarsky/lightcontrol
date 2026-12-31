@@ -4,13 +4,13 @@ the port controls the lights."""
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from fastapi import FastAPI, Query, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -27,15 +27,19 @@ from .errors import (
 from .light import Light, LightState, SceneSpeed
 from .live import Live
 from .patterns import Pattern
+from .performer import Performance
+from .show import Show, ShowStore, StaleShowError, Warnings, warnings
 from .songs import SongPlayer
 
 _STATUS: dict[type[LightError], int] = {
     InvalidRequestError: 422,
     LightNotFoundError: 404,
     AmbiguousLightError: 409,
+    StaleShowError: 409,
     CommandRejectedError: 502,
     LightConnectionError: 503,
 }
+_SOUNDS = {".mp3": "audio/mpeg", ".wav": "audio/wav", ".flac": "audio/flac", ".ogg": "audio/ogg"}
 
 
 class _Body(BaseModel):
@@ -97,11 +101,44 @@ class VolumeChange(_Body):
 class Beat(BaseModel):
     songs: list[str]  # paths from the songs folder, such as "Party/song.mp3"
     problem: str | None  # why songs cannot be played on this computer, if they cannot
+    timed: list[str]  # the songs that have a timed show
     phase: Literal["idle", "starting", "playing", "stopping"]
     song: str | None
-    light: str | None
+    light: str | None  # None for a timed show, which says itself which lights it uses
+    show: bool  # whether it is a timed show that is playing
+    problems: list[str]  # what is wrong with the lights of that show, while the rest go on
     error: str | None  # why the last song failed, if it did
     volume: int  # in percent, for this song and the next ones
+
+
+class ShowStart(_Body):
+    song: str
+    flash_limit: bool = True  # hold back whatever would flash more than three times a second
+
+
+class ShowPreview(ShowStart):
+    position: float = Field(ge=-1000, le=24 * 60 * 60 * 1000)  # where the song is, in milliseconds
+    playing: bool
+
+
+class PreviewStatus(BaseModel):
+    lights: dict[str, str | None]  # by address: what is wrong, or None. Lights not ready yet are left out
+
+
+class SavedShow(BaseModel):
+    show: Show
+    warnings: list[Warnings]  # one for each track
+
+
+class Saved(BaseModel):
+    revision: int
+    warnings: list[Warnings]
+
+
+class SongAnalysis(BaseModel):
+    duration: float  # seconds
+    beats: list[float]
+    peaks: list[int]  # how loud it is, from 0 to 100, a hundred times a second
 
 
 class NearbyLight(BaseModel):
@@ -218,6 +255,70 @@ class _Shows:
         await asyncio.gather(*(self.stop(address) for address in list(self._running)), return_exceptions=True)
 
 
+class _Preview:
+    """The timed show that a page is editing, on its lights. The page plays the song itself and says where it is. As a
+    page can close without a word, the lights go back to how they were when it says nothing for a while."""
+
+    def __init__(self, patience: float) -> None:
+        self._patience = patience
+        self._performance: Performance | None = None
+        self._song: str | None = None
+        self._limited = True
+        self._latest = 0.0
+        self._work: set[asyncio.Task[None]] = set()  # connecting takes a while, and pages should not wait for it
+        self._watching: asyncio.Task[None] | None = None
+        self._changing = asyncio.Lock()
+
+    @property
+    def lights(self) -> frozenset[str]:
+        return self._performance.lights if self._performance is not None else frozenset()
+
+    async def tell(
+        self, body: ShowPreview, load: Callable[[], Awaitable[Show]], find: Callable[[str], Awaitable[Light]]
+    ) -> PreviewStatus:
+        async with self._changing:
+            if self._performance is not None and self._song != body.song:
+                raise InvalidRequestError(f"the lights are following {self._song!r} in another page")
+            if (performance := self._performance) is None:
+                performance = Performance(await load(), find, limited=body.flash_limit)
+                self._performance, self._song, self._limited = performance, body.song, body.flash_limit
+                self._watching = asyncio.create_task(self._watch())
+                self._begin(performance.start())
+            elif body.flash_limit != self._limited:
+                self._limited = body.flash_limit
+                self._begin(performance.update(await load(), limited=body.flash_limit))
+            self._latest = asyncio.get_running_loop().time()
+            performance.set_clock(body.position, body.playing)
+            return PreviewStatus(lights=performance.status)
+
+    def changed(self, song: str, show: Show) -> None:
+        """A show was saved."""
+        if self._performance is not None and self._song == song:
+            self._begin(self._performance.update(show, limited=self._limited))
+
+    def _begin(self, work: Coroutine[Any, Any, None]) -> None:
+        task = asyncio.create_task(work)
+        self._work.add(task)
+        task.add_done_callback(self._work.discard)
+
+    async def _watch(self) -> None:
+        now = asyncio.get_running_loop().time
+        while (left := self._latest + self._patience - now()) > 0:
+            await asyncio.sleep(left)
+        self._watching = None  # so that stopping does not cancel this
+        await self.stop()
+
+    async def stop(self) -> None:
+        async with self._changing:
+            performance, self._performance, self._song = self._performance, None, None
+            if self._watching is not None:
+                self._watching.cancel()
+                self._watching = None
+            if performance is not None:
+                await asyncio.gather(*self._work, return_exceptions=True)
+                await performance.stop()
+
+
 class _WebApp(StaticFiles):
     """Browsers check for a newer version each time, so updating the package updates the app."""
 
@@ -234,16 +335,21 @@ def create_app(
     songs: str | Path = "songs",
     live_timeout: float = 5.0,
 ) -> FastAPI:
-    """`songs` is a folder of music to play to the beat. `live_timeout` is how many seconds a light waits for another
-    live picture before it goes back to how it was."""
+    """`songs` is a folder of music to play to the beat, where timed shows are saved too. `live_timeout` is how many
+    seconds a light waits for another live picture, or for news from the page that edits a timed show, before it goes
+    back to how it was."""
     lights = _Lights(scan_timeout, idle_timeout)
     shows = _Shows(live_timeout)
     player = SongPlayer(Path(songs))
+    store = ShowStore(Path(songs))
+    saving = asyncio.Lock()
+    preview = _Preview(live_timeout)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         yield
         await player.stop()
+        await preview.stop()
         await shows.close()
         await lights.close()
 
@@ -355,7 +461,10 @@ def create_app(
     async def live(light: str, body: Picture) -> None:
         """Show a picture that is about to change, for games and animation: a colour for each segment, up to about
         ten colours a second. Send one at least every few seconds, or the light goes back to how it was."""
-        await shows.show(await lights.get(light), body.colors)
+        each = await lights.get(light)
+        if each.address in player.performing | preview.lights:
+            raise InvalidRequestError("a timed song is using this light")
+        await shows.show(each, body.colors)
 
     @app.post("/lights/{light}/live/stop")
     async def live_stop(light: str) -> LiveEnd:
@@ -373,14 +482,21 @@ def create_app(
         return each.state
 
     async def beat_now() -> Beat:
-        songs = await asyncio.to_thread(player.songs)  # many folders take a while, and lights should not wait for them
+        def find() -> tuple[list[str], list[str]]:
+            songs = player.songs()
+            return songs, [song for song in songs if store.has(song)]
+
+        songs, timed = await asyncio.to_thread(find)  # many folders take a while, and lights should not wait for them
         now = player.now
         return Beat(
             songs=songs,
+            timed=timed,
             problem=player.problem,
             phase=now.phase,
             song=now.song,
             light=now.light,
+            show=now.timed,
+            problems=player.problems,
             error=now.error,
             volume=player.volume,
         )
@@ -401,6 +517,7 @@ def create_app(
         if body.color is not None:
             options.append(to_hex(parse_color(body.color)))
         each = await lights.get(body.light)
+        await preview.stop()
         host, port = request.scope["server"]  # the address this request arrived at
         await player.play(body.song, each.address, f"http://{f'[{host}]' if ':' in host else host}:{port}", options)
         return await beat_now()
@@ -413,9 +530,84 @@ def create_app(
 
     @app.post("/beat/stop")
     async def stop() -> Beat:
-        """Stop the song and put the light back to how it was."""
+        """Stop the song and put the lights back to how they were."""
         await player.stop()
         return await beat_now()
+
+    @app.get("/song/audio")
+    async def audio(song: str) -> FileResponse:
+        """A song itself, for the page that edits its timed show to play."""
+        path = await player.check(song)
+        return FileResponse(path, media_type=_SOUNDS.get(Path(song).suffix.lower()))
+
+    @app.get("/song/analysis")
+    async def analysis(song: str) -> SongAnalysis:
+        """How long a song is, where its beats are and how loud it is. It takes a while the first time."""
+        return SongAnalysis(**await player.analyse(song))
+
+    @app.get("/show")
+    async def load_show(song: str) -> SavedShow:
+        """A song's timed show: what each light does at each moment. It is empty, with revision 0, if there is none."""
+        await player.check(song)
+        show = await asyncio.to_thread(store.load, song)
+        return SavedShow(show=show, warnings=await asyncio.to_thread(warnings, show))
+
+    @app.put("/show")
+    async def save_show(song: str, body: Show) -> Saved:
+        """Save a song's timed show, beside the song. Its revision must be the one it was changed from. If it was saved
+        elsewhere since then, the answer is 409 and nothing changes."""
+        await player.check(song)
+        async with saving:
+            show = await asyncio.to_thread(store.save, song, body)
+        preview.changed(song, show)
+        return Saved(revision=show.revision, warnings=await asyncio.to_thread(warnings, show))
+
+    @app.delete("/show", status_code=204)
+    async def delete_show(song: str, revision: int) -> None:
+        """Delete a song's timed show, if this is its latest revision. The song stays."""
+        await player.check(song)
+        async with saving:
+            await asyncio.to_thread(store.delete, song, revision)
+        preview.changed(song, Show())
+
+    async def end_games(show: Show) -> None:
+        """Free a show's lights from live pictures."""
+        for track in show.tracks:
+            with suppress(LightError):  # the show will say so itself
+                await shows.stop(track.light)
+
+    @app.post("/show/play")
+    async def play_show(body: ShowStart) -> Beat:
+        """Play a song on the computer running this API while its lights perform its timed show. Replaces any song
+        playing. Lights that cannot be reached are left out."""
+        await player.check(body.song)
+        show = await asyncio.to_thread(store.load, body.song)
+        if not show.tracks:
+            raise InvalidRequestError("this song has no timed show yet")
+        await preview.stop()
+        await end_games(show)
+        await player.perform(body.song, Performance(show, lights.get, limited=body.flash_limit))
+        return await beat_now()
+
+    @app.post("/show/preview")
+    async def preview_show(body: ShowPreview) -> PreviewStatus:
+        """Make the lights follow a timed show while a page plays its song. Say where the song is whenever that changes,
+        and every second or so, or the lights go back to how they were. They follow each change that is saved."""
+        if player.now.phase != "idle":
+            raise InvalidRequestError("a song is playing on the computer; stop it first")
+
+        async def load() -> Show:
+            await player.check(body.song)
+            show = await asyncio.to_thread(store.load, body.song)
+            await end_games(show)
+            return show
+
+        return await preview.tell(body, load, lights.get)
+
+    @app.post("/show/preview/stop", status_code=204)
+    async def stop_preview() -> None:
+        """Put the lights back to how they were."""
+        await preview.stop()
 
     app.mount("/", _WebApp(directory=Path(__file__).with_name("web"), html=True))
     return app
