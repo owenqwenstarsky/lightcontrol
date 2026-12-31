@@ -52,16 +52,21 @@ class SongPlayer:
         return None
 
     def songs(self) -> list[str]:
-        if not self.folder.is_dir():
-            return []
-        files = (each for each in self.folder.iterdir() if each.suffix.lower() in SUFFIXES and each.is_file())
-        return sorted((each.name for each in files if not each.name.startswith(".")), key=str.casefold)
+        """The path of each song from the folder, with forward slashes, such as "Party/song.mp3"."""
+        found: list[Path] = []
+        for folder, folders, files in self.folder.walk():  # which does not follow links to folders, as they may loop
+            folders[:] = [each for each in folders if not each.startswith(".")]
+            songs = (folder / each for each in files if not each.startswith("."))
+            found += (
+                each.relative_to(self.folder) for each in songs if each.suffix.lower() in SUFFIXES and each.is_file()
+            )
+        return [each.as_posix() for each in sorted(found, key=lambda each: [part.casefold() for part in each.parts])]
 
     async def play(self, song: str, light: str, url: str, options: list[str]) -> None:
         """Start a song, in place of any other. `url` is where the script can reach this API."""
         if self.problem is not None:
             raise InvalidRequestError(self.problem)
-        if song not in self.songs():  # which also keeps the path inside the folder
+        if song not in await asyncio.to_thread(self.songs):  # which also keeps the path inside the folder
             raise InvalidRequestError(f"there is no song called {song!r}")
         async with self._changing:
             await self._halt()

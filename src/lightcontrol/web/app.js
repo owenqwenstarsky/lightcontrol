@@ -18,7 +18,6 @@ function h(tag, props = {}, ...children) {
 const $ = (id) => document.getElementById(id);
 const lightPath = (address) => `/lights/${encodeURIComponent(address)}`;
 const metres = (distance) => (distance === null ? "distance unknown" : `about ${distance} m`);
-const songTitle = (file) => file.replace(/\.[^.]+$/, "").replace(/[-_]+/g, " ");
 
 /** "Govee_H617E_7736" as "H617E 7736", and "piano_keys" as "Piano keys". */
 const lightTitle = (name) => name.replace(/^(govee|ihoment|gbk)_/i, "").replaceAll("_", " ");
@@ -971,6 +970,18 @@ function songsTab(address) {
     warning.hidden = !fast.checked;
   } });
 
+  const opened = new Set(); // paths of the folders that are open, as the list is drawn again whenever something changes
+  const rows = (folder, busy) => [
+    ...folder.folders.map((each) => h("li", {}, h("details", {
+      open: opened.has(each.path),
+      ontoggle: (event) => (event.target.open ? opened.add(each.path) : opened.delete(each.path)),
+    }, h("summary", {}, h("span", {}, each.title)), h("ul", { class: "songs" }, ...rows(each, busy))))),
+    ...folder.songs.map((song) => h("li", {}, h("span", {}, songTitle(song)),
+      h("button", { type: "button", disabled: busy, "aria-label": `Play ${songTitle(song)}`, onclick: () => {
+        beatRequest("/beat", { song, light: address, ...options });
+      } }, "Play"))),
+  ];
+
   drawSongs = () => {
     if (!beat) return;
     note.className = beat.problem ? "bad" : "quiet";
@@ -978,10 +989,7 @@ function songsTab(address) {
       : beat.songs.length ? "Plays on the computer, not on this device. With the colour on Current, a running pattern keeps going and pulses to the beat."
       : "No songs yet. Put MP3, WAV, FLAC or OGG files in the songs folder on the computer.";
     const busy = beat.phase === "starting" || beat.phase === "stopping";
-    list.replaceChildren(...(beat.problem ? [] : beat.songs).map((song) => h("li", {}, h("span", {}, songTitle(song)),
-      h("button", { type: "button", disabled: busy, "aria-label": `Play ${songTitle(song)}`, onclick: () => {
-        beatRequest("/beat", { song, light: address, ...options });
-      } }, "Play"))));
+    list.replaceChildren(...rows(songFolders(beat.problem ? [] : beat.songs), busy));
   };
   drawSongs();
   return h("div", { class: "stack" }, note, list, h("div", {}, h("h2", {}, "Colour"), colors.el),
