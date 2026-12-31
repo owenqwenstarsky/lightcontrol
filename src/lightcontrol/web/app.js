@@ -47,12 +47,12 @@ function toast(message) {
   toastTimer = setTimeout(() => ($("toast").textContent = ""), 6000);
 }
 
-/** GET, or POST when there is a body. Throws an Error whose message can be shown. */
-async function api(path, body) {
+/** GET, or POST when there is a body. Throws an Error whose message can be shown, with the `status` of the answer. */
+async function api(path, body, method = "POST") {
   let reply;
   try {
     reply = await fetch(path, body === undefined ? {} : {
-      method: "POST",
+      method,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
@@ -63,7 +63,7 @@ async function api(path, body) {
   if (reply.ok) return content;
   const detail = content?.detail;
   const message = Array.isArray(detail) ? detail.map((each) => each.msg).join("; ") : detail;
-  throw new Error(message ? capital(message) : `The server answered with error ${reply.status}.`);
+  throw Object.assign(new Error(message ? capital(message) : `The server answered with error ${reply.status}.`), { status: reply.status });
 }
 
 // Colour
@@ -215,6 +215,65 @@ function patternPicture(colors, motion) {
   return h("span", { class: "picture", "aria-hidden": "true" }, h("i", { class: motion ?? "", "--lights": lights }));
 }
 
+/**
+ * Lights to paint by dragging across them. `brush` says in which colour, and `onpaint` is called when the finger lifts.
+ * It listens to the whole page, as the finger may lift anywhere, until `leave` is called.
+ */
+function cellPainter(colors, brush, onpaint) {
+  let stroke = false;
+  let changed = false;
+  const cells = colors.map((_, at) => h("button", { type: "button", class: "cell", "data-at": at, onclick: (event) => {
+    if (event.detail === 0) dab(at) && onpaint(); // from a keyboard; fingers and mice are handled below
+  } }));
+  function draw() {
+    cells.forEach((cell, at) => {
+      cell.style.setProperty("--shown", colors[at]);
+      cell.setAttribute("aria-label", `Light ${at + 1}, ${colors[at] === "#000000" ? "off" : colors[at]}`);
+    });
+  }
+  function dab(at) {
+    if (colors[at] === brush()) return false;
+    colors = colors.map((color, n) => (n === at ? brush() : color));
+    draw();
+    return true;
+  }
+  const under = (event) => document.elementFromPoint(event.clientX, event.clientY)?.closest?.("[data-at]");
+  const el = h("div", {
+    class: "cells",
+    onpointerdown: (event) => {
+      const cell = event.target.closest("[data-at]");
+      if (!cell) return;
+      stroke = true;
+      changed = dab(Number(cell.dataset.at));
+    },
+    onpointermove: (event) => {
+      const cell = stroke && under(event);
+      if (cell && el.contains(cell)) changed = dab(Number(cell.dataset.at)) || changed;
+    },
+  }, ...cells);
+  const lift = () => {
+    if (!stroke) return;
+    stroke = false;
+    if (changed) onpaint();
+  };
+  addEventListener("pointerup", lift);
+  addEventListener("pointercancel", lift);
+  draw();
+  return {
+    el,
+    get colors() { return colors; },
+    get busy() { return stroke; },
+    set(next) {
+      colors = [...next];
+      draw();
+    },
+    leave() {
+      removeEventListener("pointerup", lift);
+      removeEventListener("pointercancel", lift);
+    },
+  };
+}
+
 // Sending
 
 /**
@@ -260,12 +319,12 @@ class Sender {
 let page = { leave() {}, wake() {} };
 
 function route() {
-  const [, address] = location.hash.match(/^#\/light\/(.+)$/) ?? [];
+  const [, kind, name] = location.hash.match(/^#\/(light|show)\/(.+)$/) ?? [];
   page.leave();
   $("toast").textContent = "";
   drawSongs = null;
   scrollTo(0, 0);
-  page = address ? lightPage(decodeURIComponent(address)) : listPage();
+  page = !kind ? listPage() : (kind === "light" ? lightPage : showPage)(decodeURIComponent(name));
 }
 
 function open(title, ...children) {
@@ -343,6 +402,7 @@ function lightPage(address) {
       heading(last?.address === address ? lightTitle(last.name) : "Your light"),
       h("div", { class: "scanning" }), h("p", { class: "quiet", role: "status" }, "Connecting. This can take a few seconds…")));
     try {
+      await lettingGo; // or the light would say what the show that was just edited made of it
       const light = await api(lightPath(address));
       const needsEffects = light.light_count > 0 || ["scene", "music", "video"].some((each) => light.capabilities.includes(each));
       const effects = needsEffects ? await api(`${lightPath(address)}/effects`) : null;
@@ -473,58 +533,18 @@ function lightPage(address) {
     }
 
     function paintTab() {
-      let colors = Array(light.light_count).fill("#000000");
       let motion = effects.motions[0];
       let speed = 40;
       let brush = "#a064ff";
-      let stroke = false;
       let mine = null; // what this page last sent, which needs no reading back
       const send = () => {
-        mine = JSON.stringify(colors);
-        look({ colors, motion, speed }, "/paint");
+        if (!here) return;
+        mine = JSON.stringify(cells.colors);
+        look({ colors: cells.colors, motion, speed }, "/paint");
       };
-      const cells = colors.map((_, at) => h("button", { type: "button", class: "cell", "data-at": at, onclick: (event) => {
-        if (event.detail === 0) dab(at) && send(); // from a keyboard; fingers and mice are handled below
-      } }));
-      function draw() {
-        cells.forEach((cell, at) => {
-          cell.style.setProperty("--shown", colors[at]);
-          cell.setAttribute("aria-label", `Light ${at + 1}, ${colors[at] === "#000000" ? "off" : colors[at]}`);
-        });
-      }
-      function dab(at) {
-        if (colors[at] === brush) return false;
-        colors[at] = brush;
-        draw();
-        return true;
-      }
-      let changed = false;
-      const under = (event) => document.elementFromPoint(event.clientX, event.clientY)?.closest?.("[data-at]");
-      const grid = h("div", {
-        class: "cells",
-        onpointerdown: (event) => {
-          const cell = event.target.closest("[data-at]");
-          if (!cell) return;
-          stroke = true;
-          changed = dab(Number(cell.dataset.at));
-        },
-        onpointermove: (event) => {
-          const cell = stroke && under(event);
-          if (cell && grid.contains(cell)) changed = dab(Number(cell.dataset.at)) || changed;
-        },
-      }, ...cells);
-      // The finger may lift anywhere. Only then is it sent, since each picture takes a third of a second.
-      const lift = () => {
-        if (!stroke) return;
-        stroke = false;
-        if (changed && here) send();
-      };
-      addEventListener("pointerup", lift);
-      addEventListener("pointercancel", lift);
-      cleanups.push(() => {
-        removeEventListener("pointerup", lift);
-        removeEventListener("pointercancel", lift);
-      });
+      // Only sent when the finger lifts, since each picture takes a third of a second.
+      const cells = cellPainter(Array(light.light_count).fill("#000000"), () => brush, send);
+      cleanups.push(cells.leave);
 
       const picker = colorPicker((color) => {
         brush = color;
@@ -536,8 +556,7 @@ function lightPage(address) {
         off.setAttribute("aria-pressed", "true");
       } }, "Paint with off");
       const all = (make) => () => {
-        colors = colors.map(make);
-        draw();
+        cells.set(cells.colors.map(make));
         send();
       };
       const moves = choices(effects.motions, sentence, (chosen) => {
@@ -552,22 +571,20 @@ function lightPage(address) {
       } });
       updates.push(() => {
         const painting = state.painting;
-        if (!painting || stroke || JSON.stringify(painting.colors) === mine) return;
+        if (!painting || cells.busy || JSON.stringify(painting.colors) === mine) return;
         // Whatever painted pattern is running is a starting point to change.
         ({ motion, speed } = painting);
-        colors = [...painting.colors];
-        mine = JSON.stringify(colors);
+        cells.set(painting.colors);
+        mine = JSON.stringify(painting.colors);
         moves.set(motion);
         pace.set(speed);
-        draw();
       });
-      draw();
       return h("div", { class: "stack" },
         h("p", { class: "quiet" }, `Drag across the ${light.light_count} lights to paint them. Start from a pattern if you like: whatever is running appears here.`),
-        grid,
+        cells.el,
         h("div", { class: "tools" }, off, h("button", { type: "button", onclick: all(() => brush) }, "Fill"),
-          h("button", { type: "button", onclick: all((_, at) => hexOf((at / colors.length) * 360, 100)) }, "Rainbow"),
-          h("button", { type: "button", onclick: all((_, at) => colors[colors.length - 1 - at]) }, "Flip")),
+          h("button", { type: "button", onclick: all((_, at) => hexOf((at / light.light_count) * 360, 100)) }, "Rainbow"),
+          h("button", { type: "button", onclick: all((_, at, colors) => colors[colors.length - 1 - at]) }, "Flip")),
         picker.el, h("div", {}, h("h2", {}, "Motion"), moves.el), pace.el);
     }
 
@@ -990,9 +1007,12 @@ function songsTab(address) {
   });
   pulse.set(pulsing);
   const later = h("p", { class: "quiet small", role: "status", hidden: true });
-  const settings = h("div", { class: "stack" }, h("div", {}, h("h2", {}, "Colour"), colors.el),
-    h("details", {}, h("summary", {}, "Pulse settings"), h("div", { class: "stack" }, bright.el, dim.el, delay.el,
-      h("label", { class: "check" }, fast, "Allow more than three flashes a second"), warning)));
+  const color = h("div", {}, h("h2", {}, "Colour"), colors.el);
+  const pulseOnly = h("div", { class: "stack" }, bright.el, dim.el, delay.el);
+  const about = h("summary");
+  // The flash limit is for timed shows too, so it stays in sight for them when songs do not pulse the light.
+  const settings = h("details", {}, about, h("div", { class: "stack" }, pulseOnly,
+    h("label", { class: "check" }, fast, "Allow more than three flashes a second"), warning));
 
   const opened = new Set(); // paths of the folders that are open, as the list is drawn again whenever something changes
   const rows = (folder, busy) => [
@@ -1000,22 +1020,30 @@ function songsTab(address) {
       open: opened.has(each.path),
       ontoggle: (event) => (event.target.open ? opened.add(each.path) : opened.delete(each.path)),
     }, h("summary", {}, h("span", {}, each.title)), h("ul", { class: "songs" }, ...rows(each, busy))))),
-    ...folder.songs.map((song) => h("li", {}, h("span", {}, songTitle(song)),
-      h("button", { type: "button", disabled: busy, "aria-label": `Play ${songTitle(song)}`, onclick: () => {
-        beatRequest("/beat", pulsing ? { song, light: address, ...options } : { song });
-      } }, "Play"))),
+    ...folder.songs.map((song) => {
+      const timed = beat.timed.includes(song);
+      const play = () => beatRequest("/beat", pulsing ? { song, light: address, ...options } : { song });
+      const perform = () => beatRequest("/show/play", { song, flash_limit: options.flash_limit });
+      const button = (text, label, onclick) => h("button", { type: "button", disabled: busy, "aria-label": `${label} ${songTitle(song)}`, onclick }, text);
+      return h("li", {}, h("span", {}, songTitle(song)), h("div", { class: "song-buttons" },
+        h("a", { class: "button", href: `#/show/${encodeURIComponent(song)}`, "aria-label": `Timed show for ${songTitle(song)}` }, timed ? "Edit show" : "Timed"),
+        timed && pulsing ? button("Pulse", "Pulse to", play) : button("Play", "Play", play),
+        ...(timed ? [button("Play show", "Play the timed show for", perform)] : [])));
+    }),
   ];
 
   const show = () => {
-    settings.hidden = !pulsing;
+    color.hidden = pulseOnly.hidden = !pulsing;
+    about.textContent = pulsing ? "Pulse settings" : "Timed show settings";
+    settings.hidden = !pulsing && !beat?.timed.length;
     if (!beat) return;
     // Whether a light pulses is settled when a song starts.
-    later.textContent = beat.phase !== "idle" && pulsing !== (beat.light === address) ? "Changes with the next song you play." : "";
+    later.textContent = beat.phase !== "idle" && !beat.show && pulsing !== (beat.light === address) ? "Changes with the next song you play." : "";
     later.hidden = !later.textContent;
     note.className = beat.problem ? "bad" : "quiet";
     note.textContent = beat.problem ? capital(beat.problem)
       : beat.songs.length ? `Plays on the computer, not on this device. ${pulsing
-        ? "With the colour on Current, a running pattern keeps going and pulses to the beat." : "The light stays as it is."}`
+        ? "With the colour on Current, a running pattern keeps going and pulses to the beat." : "The light stays as it is."} Timed lets you paint what your lights do throughout a song.`
       : "No songs yet. Put MP3, WAV, FLAC or OGG files in the songs folder on the computer.";
     volume.set(beat.volume);
     volume.input.disabled = Boolean(beat.problem);
@@ -1025,13 +1053,14 @@ function songsTab(address) {
   drawSongs = show;
   show();
   return h("div", { class: "stack" }, note, volume.el,
-    h("div", {}, h("div", { class: "row" }, h("span", {}, "Pulse the light to the beat"), pulse.el), later), list, settings);
+    h("div", {}, h("div", { class: "row" }, h("span", {}, "Pulse the light to the beat"), pulse.el), later), list, color, settings);
 }
 
 async function beatRequest(path, body) {
   const turn = ++beatRequests;
-  // Show it at once; starting and stopping take a moment.
-  if (beat) setBeat({ ...beat, phase: body.song ? "starting" : "stopping", song: body.song ?? beat.song, light: body.light ?? beat.light, error: null });
+  // Show it at once; starting and stopping take a moment. Until the server answers, lights in use are not back yet.
+  const show = path === "/show/play" || Boolean(beat?.show && !body.light);
+  if (beat) setBeat({ ...beat, phase: body.song ? "starting" : "stopping", song: body.song ?? beat.song, light: body.light ?? beat.light, show, problems: [], error: null });
   try {
     const next = await api(path, body);
     if (turn === beatRequests) setBeat(next);
@@ -1042,6 +1071,8 @@ async function beatRequest(path, body) {
   pollBeat(); // now, and from then on as often as playing needs
 }
 
+const usesLights = (now) => Boolean(now?.light || now?.show); // which then have no steady state to show
+
 function setBeat(next) {
   const before = beat;
   beat = volumeSender.busy ? { ...next, volume: before.volume } : next; // the server has yet to hear of the newest volume
@@ -1049,7 +1080,7 @@ function setBeat(next) {
   if (before && before.phase !== "idle" && next.phase === "idle") {
     if (next.error) toast(capital(next.error));
   }
-  if (before?.light && !next.light) page.wake(); // the light is back to how it was
+  if (usesLights(before) && !usesLights(next)) page.wake(); // the light is back to how it was
 }
 
 function showBeat() {
@@ -1057,8 +1088,13 @@ function showBeat() {
   const bar = $("beat-bar");
   bar.hidden = !beat || beat.phase === "idle";
   if (bar.hidden) return;
-  const doing = { starting: beat.light ? "Finding the beat in" : "Starting", playing: "Playing", stopping: "Stopping" }[beat.phase];
-  bar.replaceChildren(h("div", { role: "status" }, `${doing} ${songTitle(beat.song ?? "")}`),
+  const doing = {
+    starting: beat.show ? "Getting the lights ready for" : beat.light ? "Finding the beat in" : "Starting",
+    playing: "Playing",
+    stopping: "Stopping",
+  }[beat.phase];
+  bar.replaceChildren(h("div", { role: "status" }, `${doing} ${songTitle(beat.song ?? "")}`,
+    ...beat.problems.map((problem) => h("div", { class: "warn small" }, problem))),
     h("button", { type: "button", class: "main", disabled: beat.phase === "stopping", onclick: () => beatRequest("/beat/stop", {}) }, "Stop"));
 }
 
@@ -1078,7 +1114,7 @@ addEventListener("hashchange", route);
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) return;
   pollBeat();
-  if (!beat?.light) page.wake(); // one that is pulsing has no steady state to show
+  if (!usesLights(beat)) page.wake();
 });
 route();
 pollBeat();

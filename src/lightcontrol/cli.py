@@ -39,12 +39,13 @@ def _own_address() -> str | None:
 
 
 class _Quieter(logging.Filter):
-    """Leaves out the many live pictures of a game, which would bury everything else the server says."""
+    """Leaves out the many live pictures of a game and the many times that a song being edited says where it is, which
+    would bury everything else the server says."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         match record.args:
             case (_, "POST", str(path), _, int(status)):
-                return status >= 400 or not path.endswith("/live")
+                return status >= 400 or not path.endswith(("/live", "/show/preview"))
         return True
 
 

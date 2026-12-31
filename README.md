@@ -117,13 +117,13 @@ The **Songs** tab plays music on this computer while the light pulses to the bea
 files in `songs` in the folder you start the server from; `--songs FOLDER` uses another. Folders inside it show as folders
 you click to open. **Volume** sets how loud songs are, also while one plays, and leaves the computer's own volume alone.
 It is back at 100% when the server restarts. Links to folders, and anything whose name starts with a dot, are left out.
-Turn off **Pulse the light to the beat** to only play the music and leave the light as it is. Songs need
-[uv](https://docs.astral.sh/uv/). Stop one that pulses a light before the server, or the light keeps the song's colour
-and brightness.
+Turn off **Pulse the light to the beat** to only play the music and leave the light as it is. To choose what lights do at
+each moment of a song, see [timed songs](#timed-songs). Songs need [uv](https://docs.astral.sh/uv/). Stop one that
+changes a light before the server, or the light keeps the song's colour and brightness.
 
-**There is no authentication.** With `--host 0.0.0.0`, everyone on your network can control your lights and play your
-songs, so use it only on a network you trust, and do not expose it to the internet. Without it, only this computer can
-connect.
+**There is no authentication.** With `--host 0.0.0.0`, everyone on your network can control your lights, play and
+download your songs, and change their timed shows, so use it only on a network you trust, and do not expose it to the
+internet. Without it, only this computer can connect.
 
 ## REST API
 
@@ -155,7 +155,14 @@ curl -X POST localhost:8000/lights/H617A -H 'Content-Type: application/json' -d 
 | `GET /beat` | the songs there are, such as `Party/song.mp3`, what is playing and the volume |
 | `POST /beat` | play a `song`; with a `light`, pulse it to the beat, with `color`, `bright`, `dim`, `delay` and `flash_limit` |
 | `POST /beat/volume` | `volume`, from 0 to 100, for the song playing and the next ones; the reply is empty |
-| `POST /beat/stop` | stop, and put the light back to how it was |
+| `POST /beat/stop` | stop, and put the lights back to how they were |
+| `GET /show?song=…` | a song's timed show, and which parts of it may not turn out as painted |
+| `PUT /show?song=…` | save one, with the `revision` it was changed from |
+| `DELETE /show?song=…&revision=…` | delete it, and keep the song |
+| `POST /show/play` | play a `song` while its lights perform its show, with `flash_limit` |
+| `POST /show/preview` | make the lights follow a page that plays the `song` itself: `position` in milliseconds, and `playing` |
+| `POST /show/preview/stop` | end that, and put the lights back to how they were |
+| `GET /song/audio?song=…`, `GET /song/analysis?song=…` | the song itself, and its length, beats and loudness |
 
 `{light}` is an address, Bluetooth name or model. Changes reply with the light's new state.
 
@@ -205,6 +212,39 @@ with Light("H617E") as light, light.live() as live:
 An H617E takes about ten colours a second, and moving a dot takes two: one to light the new place and one to darken
 the old. If pictures come faster than that, the light skips to the newest.
 
+## Timed songs
+
+A timed song has a show: what each light does at each moment. In the web app's **Songs** tab, press **Timed** beside a
+song to paint one. Time runs across and the light's segments run down, so a colour painted on row 3 between two beats
+lights segment 3 between those beats. Add as many lights as you like, each with its own track. A computer suits it best,
+though it works on a phone too, where two fingers move and zoom.
+
+| Tool | |
+| --- | --- |
+| Brush, Box, Fill, Erase, Pick | paint as in any drawing app |
+| Sweep | drag from one segment to another, and each lights up in turn |
+| Gradient | one colour into another, over time or along the light |
+| Select | move, stretch, copy, mirror, reverse, recolour, or repeat every few beats |
+
+- Drag in the **Effects** lane to run a scene, pattern, moving painting or white. It takes the whole light, so paint
+  below it shows again when it ends.
+- Draw in the **Brightness** lane, or select part of it and pulse it on the beat. Double-click a point to remove it.
+- Painting snaps to the beats that were found. If they are off, move them or set a tempo under **Song settings**.
+- The song plays in the browser while you edit, and the lights follow, also when you move around while it is paused. Turn
+  **Lights follow** off to leave them alone. It connects to each light once, so turn it off and on again for one that was
+  out of reach.
+- Changes save by themselves, beside the song, as `song.mp3.show.json`. Keep the two together when you move them.
+
+**Play show** then plays it on the computer that runs the server, and the lights go back to how they were at the end.
+
+A light takes about ten commands a second, and each sets one colour on any of its segments. So a split into two colours
+is quick, while fifteen new colours at once take over a second. An amber mark shows where a light cannot keep up: it then
+skips ahead to stay with the song. Changes that would flash more than three times a second are held back, and marked in
+red, as they can trigger seizures in people with photosensitive epilepsy. Ticking **Allow more than three flashes a
+second** lifts that. What scenes and patterns do by themselves is not checked.
+
+If a light is early or late, move **Light timing** in its settings.
+
 ## Pulse to a song
 
 [`scripts/beat.py`](scripts/beat.py) plays a song on this computer and pulses a light to its beat, through the REST
@@ -239,8 +279,8 @@ uv run pytest
 uv run ruff check
 ```
 
-The tests use a simulated light and never touch Bluetooth. The game's rules are tested with
-[Node.js](https://nodejs.org), if it is installed.
+The tests use a simulated light and never touch Bluetooth. The rules of the game and of editing timed songs are tested
+with [Node.js](https://nodejs.org), if it is installed.
 
 ## Credits
 

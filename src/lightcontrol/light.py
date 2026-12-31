@@ -414,19 +414,23 @@ class Light:
         return Live(self)
 
     async def _send_live(self, segments: Sequence[int], rgb: tuple[int, int, int]) -> None:
-        """Colour some segments, waiting for the light to say it heard, but without reading them back as `_send` does,
-        which takes twice as long."""
+        """Colour some segments, quickly."""
+        await self._send_quickly(intents.SegmentColour(((tuple(segments), rgb),)))
+
+    async def _send_quickly(self, intent: Intent) -> None:
+        """Send something small, waiting for the light to say it heard, but without reading it back as `_send` does,
+        which takes twice as long. `state` is only right again after a `refresh`."""
         device = await self._ready()
         with _translated():
             model, commands = device.identity.current, device.commands
-            frames = intents.frames(model, intents.SegmentColour(((tuple(segments), rgb),)))
+            frames = intents.frames(model, intent)
             keys = tuple(status.reply_keys(model, frames))
             async with commands._lock, device.link.session():
                 commands._full_refresh_requested = True  # its state is no longer what the engine thinks
                 replies = await commands._exchange.send(frames, _LIVE_REPLY, keys=keys)
         for key, reply in zip(keys, replies, strict=True):
             if isinstance(reply, Ack) and not reply.ok:
-                raise CommandRejectedError("the light refused a colour")
+                raise CommandRejectedError("the light refused a change")
             if key is not None and reply is None:
                 raise LightConnectionError("the light did not answer")
 

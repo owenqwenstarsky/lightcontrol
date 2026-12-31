@@ -27,6 +27,8 @@ def test_the_rules_of_the_game() -> None:
         ("POST", "/lights/A/live", 503, True),
         ("POST", "/lights/A/live/stop", 200, True),
         ("GET", "/lights", 200, True),
+        ("POST", "/show/preview", 200, False),
+        ("POST", "/show/preview/stop", 204, True),
     ],
 )
 def test_a_game_does_not_flood_the_servers_log(method: str, path: str, status: int, said: bool) -> None:
