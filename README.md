@@ -163,7 +163,7 @@ As with the web app, there is no authentication, and only this computer can conn
 ## Patterns
 
 Many strips can show a different colour on every light, which is finer than their segments: an H617E has 30 lights in 15
-segments. `set_pattern` starts one of 19 ready-made patterns, such as Nebula, Comet Race, Double Helix, Stained Glass and
+segments. `set_pattern` starts one of 20 ready-made patterns, such as Nebula, Comet Race, Double Helix, Stained Glass and
 Meteor Storm. "Surprise" makes up a new one, named with a number that brings it back. `paint` draws your own.
 
 ```python
