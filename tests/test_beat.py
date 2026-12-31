@@ -7,6 +7,7 @@ import importlib.util
 import sys
 from itertools import pairwise
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import numpy as np
@@ -254,9 +255,63 @@ async def test_the_light_goes_back_to_how_it_was(setup) -> None:
         assert (await api.get("/lights/H617A")).json()["state"] == before
 
 
+def test_volume_goes_from_silence_to_the_song_as_it_is() -> None:
+    gains = [beat.gain(volume) for volume in range(101)]
+    assert (gains[0], gains[100]) == (0, 1)
+    assert gains == sorted(set(gains))
+
+
+def test_the_volume_follows_each_line() -> None:
+    player = SimpleNamespace(volume=100)
+    heard = []
+
+    def lines():
+        for line in (b"40\n", b"0\n", b"75\n"):
+            yield line
+            heard.append(player.volume)
+
+    beat.follow_volume(player, lines())
+    assert heard == [40, 0, 75]
+
+
+def test_the_player_slides_to_a_new_volume(monkeypatch) -> None:
+    np = pytest.importorskip("numpy", reason="needs numpy, which only the script uses")
+
+    class Stop(Exception): ...
+
+    fake = SimpleNamespace(CallbackStop=Stop, PortAudioError=OSError, OutputStream=lambda **_: None)
+    monkeypatch.setitem(sys.modules, "sounddevice", fake)
+    samples = np.linspace(-1, 1, 1000, dtype="float32").reshape(500, 2)
+    player = beat.Player(samples, 100)
+    times = SimpleNamespace(outputBufferDacTime=0.0)
+
+    def fill():
+        out = np.full((200, 2), 9, dtype="float32")
+        with contextlib.suppress(Stop):
+            player._fill(out, 200, times, None)
+        return out
+
+    assert (fill() == samples[:200]).all()  # untouched at full volume
+    player.volume = 50
+    ratio = fill() / samples[200:400]
+    assert ratio[0] == pytest.approx(1) and ratio[-1] == pytest.approx(0.25)
+    assert (np.diff(ratio[:, 0]) < 0).all() and np.abs(np.diff(ratio[:, 0])).max() < 0.01
+    out = fill()  # the end of the song, and silence after it
+    assert out[:100] == pytest.approx(samples[400:] * 0.25) and (out[100:] == 0).all()
+
+
 def test_arguments(capsys) -> None:
     args = beat.arguments(["song.mp3", "#a064ff", "--light", "H617E", "--delay", "-40"])
     assert (args.color, args.bright, args.dim, args.delay) == ("#a064ff", 100, 10, -40)
-    for bad in (["--bright", "0"], ["--dim", "101"], ["--bright", "20", "--dim", "20"], ["--dim", "x"]):
+    assert (args.volume, args.volume_from_stdin) == (100, False)
+    assert beat.arguments(["song.mp3", "--volume", "0"]).volume == 0
+    for bad in (
+        ["--volume", "101"],
+        ["--volume", "-1"],
+        ["--bright", "0"],
+        ["--dim", "101"],
+        ["--bright", "20", "--dim", "20"],
+        ["--dim", "x"],
+    ):
         with pytest.raises(SystemExit):
             beat.arguments(["song.mp3", *bad])
