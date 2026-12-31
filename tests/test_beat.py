@@ -1,4 +1,4 @@
-"""The beat script's decisions, on a pretend clock: no sound, light or network."""
+"""Finding the beat in made-up songs, and the beat script's decisions on a pretend clock: no sound, light or network."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
+import numpy as np
 import pytest
 
 from lightcontrol.api import create_app
@@ -57,6 +58,44 @@ class Show:
             sleep=self.sleep,
         )
         return [when for when, level in self.seen if level == 100]
+
+
+def drums(hits, end: float, rate: int, channels: int = 1) -> np.ndarray:
+    """A song that is only a drum, over a little noise."""
+    song = np.random.default_rng(0).normal(0, 0.01, int(end * rate))
+    when = np.arange(int(0.08 * rate)) / rate
+    drum = np.exp(-when / 0.015) * np.sin(2 * np.pi * 180 * when)
+    for hit in hits:
+        at = int(hit * rate)
+        song[at : at + len(drum)] += drum[: len(song) - at]
+    return np.repeat(song[:, None], channels, axis=1).astype(np.float32)
+
+
+@pytest.mark.parametrize(
+    ("bpm", "rate", "channels"), [(75, 44100, 2), (90, 48000, 2), (120, 22050, 1), (133, 44100, 1), (150, 48000, 2)]
+)
+def test_beats_are_found_where_the_drum_is(bpm: int, rate: int, channels: int) -> None:
+    hits = every(60 / bpm, 30)
+    beats = beat.find_beats(drums(hits, 30, rate, channels), rate)
+    # It takes a beat or two to settle in, and may leave off the last.
+    beats, hits = ([each for each in times if 1.7 < each < 27.9] for times in (beats, hits))
+    assert len(beats) == len(hits)
+    assert max(abs(a - b) for a, b in zip(beats, hits, strict=True)) < 0.03
+
+
+def test_beats_keep_going_through_a_break_but_not_past_the_end() -> None:
+    hits = every(0.5, 30)
+    played = [hit for hit in hits if not 10 <= hit < 14]
+    beats = beat.find_beats(drums(played, 40, 44100), 44100)
+    assert all(b - a == pytest.approx(0.5, abs=0.06) for a, b in pairwise(beats))
+    assert beats[0] < 1.1 and played[-1] - 0.6 < beats[-1] < played[-1] + 0.6
+
+
+def test_silence_and_very_short_songs_do_not_fail() -> None:
+    assert beat.find_beats(np.zeros((44100, 2), np.float32), 44100) == []
+    song = drums(every(0.5, 3, start=0.01), 3, 44100)
+    for length in (1, 600, 2000, 5000, 20000, 60000):
+        assert all(0 <= each <= length / 44100 for each in beat.find_beats(song[:length], 44100))
 
 
 @pytest.mark.parametrize("bpm", [60, 90, 120, 150])

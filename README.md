@@ -49,9 +49,9 @@ lightcontrol scan
 
 - **"No powered Bluetooth adapters found"**: run `sudo rfkill unblock bluetooth`, then `bluetoothctl power on`.
 - **Permission denied**: run `sudo usermod -aG bluetooth $USER`, then log out and in again.
-- **Songs** play from the Pi, through whichever output it uses by default. The first takes much longer to start, as uv
-  downloads what it needs, and finding the beat is slower than on a laptop. If the light is out of step with the
-  speakers, move **Light timing** under **Pulse settings**.
+- **Songs** play from the Pi, through whichever output it uses by default. The first takes longer to start, as uv
+  downloads what it needs. If the light is out of step with the speakers, move **Light timing** under **Pulse
+  settings**.
 
 ## Python
 
@@ -242,5 +242,6 @@ The tests use a simulated light and never touch Bluetooth. The game's rules are 
 ## Credits
 
 The Bluetooth protocol comes from [ha-govee-led-ble](https://github.com/teh-hippo/ha-govee-led-ble) by teh-hippo, under
-the MIT licence. [What was copied and changed](src/lightcontrol/_engine/README.md) is recorded beside the code. This
+the MIT licence. [What was copied and changed](src/lightcontrol/_engine/README.md) is recorded beside the code. The way
+the beat is found comes from [librosa](https://librosa.org) and Dan Ellis's "Beat Tracking by Dynamic Programming". This
 project is not affiliated with Govee.
