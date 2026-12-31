@@ -81,7 +81,7 @@ class PartChange(_Body):
 
 
 class BeatStart(_Body):
-    song: str
+    song: str  # as `GET /beat` lists it
     light: str
     color: str | None = None  # None keeps the light's own
     bright: int = Field(100, ge=1, le=100)
@@ -91,7 +91,7 @@ class BeatStart(_Body):
 
 
 class Beat(BaseModel):
-    songs: list[str]
+    songs: list[str]  # paths from the songs folder, such as "Party/song.mp3"
     problem: str | None  # why songs cannot be played on this computer, if they cannot
     phase: Literal["idle", "starting", "playing", "stopping"]
     song: str | None
@@ -367,10 +367,11 @@ def create_app(
         await each.set_part(part, body.on)
         return each.state
 
-    def beat_now() -> Beat:
+    async def beat_now() -> Beat:
+        songs = await asyncio.to_thread(player.songs)  # many folders take a while, and lights should not wait for them
         now = player.now
         return Beat(
-            songs=player.songs(),
+            songs=songs,
             problem=player.problem,
             phase=now.phase,
             song=now.song,
@@ -381,7 +382,7 @@ def create_app(
     @app.get("/beat")
     async def beat() -> Beat:
         """The songs there are to play, and what is playing."""
-        return beat_now()
+        return await beat_now()
 
     @app.post("/beat")
     async def play(request: Request, body: BeatStart) -> Beat:
@@ -396,13 +397,13 @@ def create_app(
         each = await lights.get(body.light)
         host, port = request.scope["server"]  # the address this request arrived at
         await player.play(body.song, each.address, f"http://{f'[{host}]' if ':' in host else host}:{port}", options)
-        return beat_now()
+        return await beat_now()
 
     @app.post("/beat/stop")
     async def stop() -> Beat:
         """Stop the song and put the light back to how it was."""
         await player.stop()
-        return beat_now()
+        return await beat_now()
 
     app.mount("/", _WebApp(directory=Path(__file__).with_name("web"), html=True))
     return app

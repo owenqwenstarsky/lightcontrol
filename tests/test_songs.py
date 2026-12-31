@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import shutil
 import signal
+import subprocess
 from pathlib import Path
 
 import httpx
@@ -99,6 +101,41 @@ async def test_a_song_from_start_to_finish(api, scripts, tmp_path) -> None:
     assert (done["phase"], done["song"], done["error"]) == ("idle", None, None)
 
 
+async def test_songs_in_folders_are_listed_and_played(api, scripts, tmp_path) -> None:
+    for path in (
+        "Party/Late night/d.flac",
+        "Party/c.ogg",
+        "Party/cover.jpg",
+        "a/z.mp3",
+        "Empty/notes.txt",
+        ".git/no.mp3",
+    ):
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).touch()
+    (tmp_path / "folder.mp3").mkdir()
+    (tmp_path / "Party" / "loop").symlink_to(tmp_path, target_is_directory=True)
+    (tmp_path / "Party" / "linked.mp3").symlink_to(tmp_path / "b.mp3")
+    assert (await api.get("/beat")).json()["songs"] == [
+        *("a/z.mp3", "A.WAV", "b.mp3"),
+        *("Party/c.ogg", "Party/Late night/d.flac", "Party/linked.mp3"),
+    ]
+    reply = await api.post("/beat", json={**START, "song": "Party/Late night/d.flac"})
+    assert (reply.status_code, reply.json()["song"]) == (200, "Party/Late night/d.flac")
+    assert str((tmp_path / "Party" / "Late night" / "d.flac").resolve()) in scripts[0].command
+
+
+async def test_without_a_songs_folder_there_are_no_songs(tmp_path) -> None:
+    assert songs.SongPlayer(tmp_path / "missing").songs() == []
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs Node.js")
+def test_the_web_app_sorts_songs_into_folders() -> None:
+    ran = subprocess.run(
+        ["node", "--test", Path(__file__).with_name("songs.test.js")], capture_output=True, text=True, timeout=60
+    )
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+
+
 async def test_the_flash_limit_is_on_unless_turned_off(api, scripts) -> None:
     await api.post("/beat", json={**START, "flash_limit": False})
     assert "--no-flash-limit" in scripts[0].command
@@ -138,6 +175,7 @@ async def test_failures_are_explained(api, scripts) -> None:
     ("change", "status"),
     [
         ({"song": "../b.mp3"}, 422),
+        ({"song": "Party/../b.mp3"}, 422),
         ({"song": "notes.txt"}, 422),
         ({"dim": 100}, 422),
         ({"bright": 0}, 422),

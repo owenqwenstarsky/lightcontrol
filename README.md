@@ -114,7 +114,8 @@ lights, nearest first. Choose one to control everything it supports: power, brig
 each light with your finger, scenes, music and video modes, segments and parts, and a [game](#game). On a phone, "Add to Home Screen" makes it open like any other app.
 
 The **Songs** tab plays music on this computer while the light pulses to the beat. It lists the MP3, WAV, FLAC and OGG
-files in `songs` in the folder you start the server from; `--songs FOLDER` uses another. It needs
+files in `songs` in the folder you start the server from; `--songs FOLDER` uses another. Folders inside it show as folders
+you click to open. Links to folders, and anything whose name starts with a dot, are left out. It needs
 [uv](https://docs.astral.sh/uv/). Stop the song before the server, or the light keeps the song's colour and brightness.
 
 **There is no authentication.** With `--host 0.0.0.0`, everyone on your network can control your lights and play your
@@ -148,7 +149,7 @@ curl -X POST localhost:8000/lights/H617A -H 'Content-Type: application/json' -d 
 | `POST /lights/{light}/live` | `colors`, one for each segment, for pictures that change many times a second |
 | `POST /lights/{light}/live/stop` | end those, and put the light back to how it was |
 | `POST /lights/{light}/parts/{part}` | `on` |
-| `GET /beat` | the songs there are, and what is playing |
+| `GET /beat` | the songs there are, such as `Party/song.mp3`, and what is playing |
 | `POST /beat` | play a `song` on a `light`, with `color`, `bright`, `dim`, `delay` and `flash_limit` |
 | `POST /beat/stop` | stop, and put the light back to how it was |
 
