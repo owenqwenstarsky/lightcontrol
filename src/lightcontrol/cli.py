@@ -93,7 +93,7 @@ def main(argv: list[str] | None = None) -> int:
         help="seconds to stay connected to an unused light; longer responds faster but keeps the Govee app out",
     )
 
-    serve.add_argument("--songs", default="songs", help="folder of music to play to the beat (default: ./%(default)s)")
+    serve.add_argument("--songs", default="songs", help="folder of music to play (default: ./%(default)s)")
 
     args = parser.parse_args(argv)
     if args.command == "scan":

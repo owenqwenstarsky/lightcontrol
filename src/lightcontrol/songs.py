@@ -1,4 +1,5 @@
-"""Play songs on this computer while a light pulses to them, by running the beat script beside the server."""
+"""Play songs on this computer, with or without a light pulsing to them, by running the beat script beside the
+server."""
 
 from __future__ import annotations
 
@@ -26,7 +27,7 @@ _SCRIPT = next((p for p in (_HERE / "_beat.py", _HERE.parents[1] / "scripts" / "
 class Playing:
     phase: Literal["idle", "starting", "playing", "stopping"] = "idle"
     song: str | None = None
-    light: str | None = None  # its address
+    light: str | None = None  # the address of the one pulsing, if any
     error: str | None = None  # why the last song failed, if it did
 
 
@@ -63,8 +64,9 @@ class SongPlayer:
             )
         return [each.as_posix() for each in sorted(found, key=lambda each: [part.casefold() for part in each.parts])]
 
-    async def play(self, song: str, light: str, url: str, options: list[str]) -> None:
-        """Start a song, in place of any other. `url` is where the script can reach this API."""
+    async def play(self, song: str, light: str | None, url: str, options: list[str]) -> None:
+        """Start a song, in place of any other. Without a light it only plays. `url` is where the script can reach this
+        API."""
         if self.problem is not None:
             raise InvalidRequestError(self.problem)
         if song not in await asyncio.to_thread(self.songs):  # which also keeps the path inside the folder
@@ -72,9 +74,10 @@ class SongPlayer:
         async with self._changing:
             await self._halt()
             path = str((self.folder / song).resolve())
-            options = [*options, "--volume", str(self.volume), "--volume-from-stdin"]
+            target = ["--no-light"] if light is None else ["--light", light, "--url", url]
+            options = [*target, *options, "--volume", str(self.volume), "--volume-from-stdin"]
             process = await asyncio.create_subprocess_exec(
-                *("uv", "run", "--quiet", "--script", str(_SCRIPT), path, "--light", light, "--url", url, *options),
+                *("uv", "run", "--quiet", "--script", str(_SCRIPT), path, *options),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,

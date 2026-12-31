@@ -82,7 +82,7 @@ class PartChange(_Body):
 
 class BeatStart(_Body):
     song: str  # as `GET /beat` lists it
-    light: str
+    light: str | None = None  # None only plays the song; the rest is about how the light pulses
     color: str | None = None  # None keeps the light's own
     bright: int = Field(100, ge=1, le=100)
     dim: int = Field(10, ge=1, le=100)
@@ -99,7 +99,7 @@ class Beat(BaseModel):
     problem: str | None  # why songs cannot be played on this computer, if they cannot
     phase: Literal["idle", "starting", "playing", "stopping"]
     song: str | None
-    light: str | None
+    light: str | None  # the address of the one pulsing, if any
     error: str | None  # why the last song failed, if it did
     volume: int  # in percent, for this song and the next ones
 
@@ -234,7 +234,7 @@ def create_app(
     songs: str | Path = "songs",
     live_timeout: float = 5.0,
 ) -> FastAPI:
-    """`songs` is a folder of music to play to the beat. `live_timeout` is how many seconds a light waits for another
+    """`songs` is a folder of music to play. `live_timeout` is how many seconds a light waits for another
     live picture before it goes back to how it was."""
     lights = _Lights(scan_timeout, idle_timeout)
     shows = _Shows(live_timeout)
@@ -392,7 +392,15 @@ def create_app(
 
     @app.post("/beat")
     async def play(request: Request, body: BeatStart) -> Beat:
-        """Play a song on the computer running this API, pulsing a light to its beat. Replaces any song playing."""
+        """Play a song on the computer running this API, pulsing a light to its beat. Without a `light` it only plays,
+        and every light stays as it is. Replaces any song playing."""
+        host, port = request.scope["server"]  # the address this request arrived at
+        url = f"http://{f'[{host}]' if ':' in host else host}:{port}"
+        if body.light is None:
+            if unused := body.model_fields_set - {"song", "light"}:
+                raise InvalidRequestError(f"without a light there is no use for {', '.join(sorted(unused))}")
+            await player.play(body.song, None, url, [])
+            return await beat_now()
         if body.dim >= body.bright:
             raise InvalidRequestError("dim must be lower than bright")
         options = ["--bright", str(body.bright), "--dim", str(body.dim), f"--delay={body.delay}"]
@@ -401,8 +409,7 @@ def create_app(
         if body.color is not None:
             options.append(to_hex(parse_color(body.color)))
         each = await lights.get(body.light)
-        host, port = request.scope["server"]  # the address this request arrived at
-        await player.play(body.song, each.address, f"http://{f'[{host}]' if ':' in host else host}:{port}", options)
+        await player.play(body.song, each.address, url, options)
         return await beat_now()
 
     @app.post("/beat/volume", status_code=204)

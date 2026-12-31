@@ -103,6 +103,28 @@ async def test_a_song_from_start_to_finish(api, scripts, tmp_path) -> None:
     assert (done["phase"], done["song"], done["error"]) == ("idle", None, None)
 
 
+async def test_a_song_can_play_without_a_light(api, scripts, scanner, tmp_path) -> None:
+    reply = (await api.post("/beat", json={"song": "b.mp3"})).json()
+    assert (reply["phase"], reply["song"], reply["light"]) == ("starting", "b.mp3", None)
+    command = scripts[0].command
+    args = beat.arguments(command[command.index("--script") + 2 :])
+    assert (args.song, args.no_light, args.light) == ((tmp_path / "b.mp3").resolve(), True, None)
+    assert args.volume_from_stdin
+    await scripts[0].say("Playing b.mp3. Ctrl+C stops.")
+    playing = (await api.get("/beat")).json()
+    assert (playing["phase"], playing["light"]) == ("playing", None)
+    assert (await api.post("/beat/stop")).json()["phase"] == "idle"
+    assert scripts[0].signals == [signal.SIGTERM]
+    assert scanner.scans == 0  # nor was one looked for
+
+
+async def test_songs_with_and_without_a_light_replace_each_other(api, scripts) -> None:
+    without = {**START, "light": None}
+    for number, (body, light) in enumerate([(START, ADDRESS), (without, None), (START, ADDRESS)]):
+        assert (await api.post("/beat", json=body)).json()["light"] == light
+        assert [script.signals for script in scripts] == [[signal.SIGTERM]] * number + [[]]
+
+
 async def test_songs_in_folders_are_listed_and_played(api, scripts, tmp_path) -> None:
     for path in (
         "Party/Late night/d.flac",
@@ -230,6 +252,9 @@ async def test_failures_are_explained(api, scripts) -> None:
         ({"bright": 0}, 422),
         ({"color": "orangish"}, 422),
         ({"light": "H6199"}, 404),
+        ({"light": None, "color": "red"}, 422),
+        ({"light": None, "flash_limit": False}, 422),
+        ({"light": None, "song": "missing.mp3"}, 422),
     ],
 )
 async def test_mistakes_start_nothing(api, scripts, change: dict, status: int) -> None:

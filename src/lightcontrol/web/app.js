@@ -945,7 +945,8 @@ const volumeSender = new Sender(() => beatRequests++, (error) => {
 function songsTab(address) {
   const saved = memory.get("beat", {});
   const options = { bright: saved.bright ?? 100, dim: saved.dim ?? 10, delay: saved.delay ?? 0, color: saved.color ?? null, flash_limit: true };
-  const keep = () => memory.set("beat", { bright: options.bright, dim: options.dim, delay: options.delay, color: options.color });
+  let pulsing = saved.pulsing ?? true; // or else songs only play, and the light stays as it is
+  const keep = () => memory.set("beat", { pulsing, bright: options.bright, dim: options.dim, delay: options.delay, color: options.color });
 
   const list = h("ul", { class: "songs" });
   const note = h("p", { class: "quiet" });
@@ -982,6 +983,17 @@ function songsTab(address) {
     warning.hidden = !fast.checked;
   } });
 
+  const pulse = toggle("Pulse the light to the beat", (on) => {
+    pulsing = on;
+    keep();
+    show();
+  });
+  pulse.set(pulsing);
+  const later = h("p", { class: "quiet small", role: "status", hidden: true });
+  const settings = h("div", { class: "stack" }, h("div", {}, h("h2", {}, "Colour"), colors.el),
+    h("details", {}, h("summary", {}, "Pulse settings"), h("div", { class: "stack" }, bright.el, dim.el, delay.el,
+      h("label", { class: "check" }, fast, "Allow more than three flashes a second"), warning)));
+
   const opened = new Set(); // paths of the folders that are open, as the list is drawn again whenever something changes
   const rows = (folder, busy) => [
     ...folder.folders.map((each) => h("li", {}, h("details", {
@@ -990,25 +1002,30 @@ function songsTab(address) {
     }, h("summary", {}, h("span", {}, each.title)), h("ul", { class: "songs" }, ...rows(each, busy))))),
     ...folder.songs.map((song) => h("li", {}, h("span", {}, songTitle(song)),
       h("button", { type: "button", disabled: busy, "aria-label": `Play ${songTitle(song)}`, onclick: () => {
-        beatRequest("/beat", { song, light: address, ...options });
+        beatRequest("/beat", pulsing ? { song, light: address, ...options } : { song });
       } }, "Play"))),
   ];
 
-  drawSongs = () => {
+  const show = () => {
+    settings.hidden = !pulsing;
     if (!beat) return;
+    // Whether a light pulses is settled when a song starts.
+    later.textContent = beat.phase !== "idle" && pulsing !== (beat.light === address) ? "Changes with the next song you play." : "";
+    later.hidden = !later.textContent;
     note.className = beat.problem ? "bad" : "quiet";
     note.textContent = beat.problem ? capital(beat.problem)
-      : beat.songs.length ? "Plays on the computer, not on this device. With the colour on Current, a running pattern keeps going and pulses to the beat."
+      : beat.songs.length ? `Plays on the computer, not on this device. ${pulsing
+        ? "With the colour on Current, a running pattern keeps going and pulses to the beat." : "The light stays as it is."}`
       : "No songs yet. Put MP3, WAV, FLAC or OGG files in the songs folder on the computer.";
     volume.set(beat.volume);
     volume.input.disabled = Boolean(beat.problem);
     const busy = beat.phase === "starting" || beat.phase === "stopping";
     list.replaceChildren(...rows(songFolders(beat.problem ? [] : beat.songs), busy));
   };
-  drawSongs();
-  return h("div", { class: "stack" }, note, volume.el, list, h("div", {}, h("h2", {}, "Colour"), colors.el),
-    h("details", {}, h("summary", {}, "Pulse settings"), h("div", { class: "stack" }, bright.el, dim.el, delay.el,
-      h("label", { class: "check" }, fast, "Allow more than three flashes a second"), warning)));
+  drawSongs = show;
+  show();
+  return h("div", { class: "stack" }, note, volume.el,
+    h("div", {}, h("div", { class: "row" }, h("span", {}, "Pulse the light to the beat"), pulse.el), later), list, settings);
 }
 
 async function beatRequest(path, body) {
@@ -1031,8 +1048,8 @@ function setBeat(next) {
   if (JSON.stringify(before) !== JSON.stringify(beat)) showBeat();
   if (before && before.phase !== "idle" && next.phase === "idle") {
     if (next.error) toast(capital(next.error));
-    page.wake(); // the light is back to how it was
   }
+  if (before?.light && !next.light) page.wake(); // the light is back to how it was
 }
 
 function showBeat() {
@@ -1040,7 +1057,7 @@ function showBeat() {
   const bar = $("beat-bar");
   bar.hidden = !beat || beat.phase === "idle";
   if (bar.hidden) return;
-  const doing = { starting: "Finding the beat in", playing: "Playing", stopping: "Stopping" }[beat.phase];
+  const doing = { starting: beat.light ? "Finding the beat in" : "Starting", playing: "Playing", stopping: "Stopping" }[beat.phase];
   bar.replaceChildren(h("div", { role: "status" }, `${doing} ${songTitle(beat.song ?? "")}`),
     h("button", { type: "button", class: "main", disabled: beat.phase === "stopping", onclick: () => beatRequest("/beat/stop", {}) }, "Stop"));
 }
@@ -1061,7 +1078,7 @@ addEventListener("hashchange", route);
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) return;
   pollBeat();
-  if (!beat || beat.phase === "idle") page.wake();
+  if (!beat?.light) page.wake(); // one that is pulsing has no steady state to show
 });
 route();
 pollBeat();
