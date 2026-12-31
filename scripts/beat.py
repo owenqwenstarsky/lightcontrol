@@ -8,7 +8,7 @@
     uv run scripts/beat.py song.mp3 "#a064ff"
 
 It needs the REST API running (`lightcontrol serve`). Ctrl+C stops early. Either way the light then goes back to how
-it was.
+it was. With --no-light it only plays the song, and needs no API.
 """
 
 from __future__ import annotations
@@ -427,7 +427,9 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Play a song and pulse a light to its beat.")
     parser.add_argument("song", type=Path, help="an MP3, WAV, FLAC or OGG file")
     parser.add_argument("color", nargs="?", help='such as "#a064ff" or orange; the light keeps its own if left out')
-    parser.add_argument("--light", help="address, Bluetooth name or model; not needed if only one is nearby")
+    which = parser.add_mutually_exclusive_group()
+    which.add_argument("--light", help="address, Bluetooth name or model; not needed if only one is nearby")
+    which.add_argument("--no-light", action="store_true", help="only play the song, and leave every light alone")
     parser.add_argument("--bright", type=percent, default=100, help="brightness on the beat (default 100)")
     parser.add_argument("--dim", type=percent, default=10, help="brightness between beats (default 10)")
     parser.add_argument(
@@ -450,12 +452,37 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.dim >= args.bright:
         parser.error("--dim must be lower than --bright")
+    if args.no_light and args.color:
+        parser.error("a color needs a light, so it cannot go with --no-light")
     return args
+
+
+def prepare(args: argparse.Namespace, samples: Any, rate: int) -> Player:
+    """A player for the song, at the volume asked for."""
+    player = Player(samples, rate, args.volume)
+    if args.volume_from_stdin:
+        # Unbuffered, because Python can crash on exit while a thread is waiting for the buffered `sys.stdin`.
+        lines = open(0, "rb", buffering=0, closefd=False)  # noqa: SIM115
+        threading.Thread(target=follow_volume, args=(player, lines), daemon=True).start()
+    return player
+
+
+def play_only(args: argparse.Namespace) -> None:
+    """Play the song without a light."""
+    check_sound()
+    player = prepare(args, *load(args.song))
+    print(f"Playing {args.song.name}. Ctrl+C stops.")
+    with player:
+        while player.playing():
+            time.sleep(0.05)
 
 
 def run(args: argparse.Namespace) -> None:
     if not args.song.is_file():
         raise Problem(f"there is no file {args.song}")
+    if args.no_light:
+        play_only(args)
+        return
     min_gap = SAFE_GAP
     if args.no_flash_limit:
         min_gap = FASTEST_GAP
@@ -476,11 +503,7 @@ def run(args: argparse.Namespace) -> None:
         beats = thin(find_beats(samples, rate), min_gap)
         if not beats:
             raise Problem(f"could not find a beat in {args.song.name}")
-        player = Player(samples, rate, args.volume)
-        if args.volume_from_stdin:
-            # Unbuffered, because Python can crash on exit while a thread is waiting for the buffered `sys.stdin`.
-            lines = open(0, "rb", buffering=0, closefd=False)  # noqa: SIM115
-            threading.Thread(target=follow_volume, args=(player, lines), daemon=True).start()
+        player = prepare(args, samples, rate)
         api.request("POST", light, {"brightness": args.dim})  # also reconnects the light, so the first beat is on time
         print(f"Playing {args.song.name}. Ctrl+C stops.")
         with player:

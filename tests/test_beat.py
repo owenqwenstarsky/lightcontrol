@@ -172,6 +172,38 @@ def test_turning_the_limit_off_warns_and_goes_on(flags, tmp_path, monkeypatch, c
     assert used["beats"] == every(0.3, 10)[:: 1 if flags else 2]
 
 
+def test_without_a_light_the_song_plays_to_its_end_and_nothing_else_happens(tmp_path, monkeypatch, capsys) -> None:
+    def untouched(*_: object) -> None:
+        raise AssertionError("only a light needs this")
+
+    class FakePlayer:
+        def __init__(self, samples: object, rate: int, volume: int) -> None:
+            assert (samples, rate, volume) == ("samples", 44100, 40)
+            self.left, self.events = 3, events
+
+        def __enter__(self) -> None:
+            self.events.append("start")
+
+        def __exit__(self, *_: object) -> None:
+            self.events.append("close")
+
+        def playing(self) -> bool:
+            self.left -= 1
+            return self.left >= 0
+
+    events: list[str] = []
+    (tmp_path / "song.mp3").touch()
+    monkeypatch.setattr(beat, "Api", untouched)
+    monkeypatch.setattr(beat, "find_beats", untouched)
+    monkeypatch.setattr(beat, "check_sound", lambda: None)
+    monkeypatch.setattr(beat, "load", lambda _path: ("samples", 44100))
+    monkeypatch.setattr(beat, "Player", FakePlayer)
+    monkeypatch.setattr(beat.time, "sleep", lambda _seconds: events.append("wait"))
+    beat.run(beat.arguments([str(tmp_path / "song.mp3"), "--no-light", "--volume", "40"]))
+    assert events == ["start", "wait", "wait", "wait", "close"]
+    assert capsys.readouterr().out.startswith("Playing song.mp3")  # which the server waits for
+
+
 def test_missing_portaudio_is_explained_before_anything_else(tmp_path, monkeypatch, capsys) -> None:
     class NoPortAudio:
         def find_spec(self, name, *_: object) -> None:
@@ -312,6 +344,8 @@ def test_arguments(capsys) -> None:
         ["--dim", "101"],
         ["--bright", "20", "--dim", "20"],
         ["--dim", "x"],
+        ["--no-light", "--light", "H617E"],
+        ["#a064ff", "--no-light"],
     ):
         with pytest.raises(SystemExit):
             beat.arguments(["song.mp3", *bad])
