@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from lightcontrol import InvalidRequestError, Light, patterns
@@ -63,6 +65,13 @@ async def test_every_pattern_starts(strip: FakeStrip, name: str) -> None:
             assert painted_lights(strip.uploads[-1])[2] == list(state.painting.colors)
         else:
             assert strip.uploads[-1][0] == 2
+
+
+def test_the_red_meteor_storm_only_differs_in_colour() -> None:
+    storm, red = patterns.layered("Meteor Storm", LIGHTS), patterns.layered("Red Meteor Storm", LIGHTS)
+    assert storm is not None and red is not None
+    assert [replace(layer, palette=()) for layer in red[1]] == [replace(layer, palette=()) for layer in storm[1]]
+    assert all(r > 2 * max(g, b) for layer in red[1] for r, g, b in layer.palette)
 
 
 async def test_a_surprise_can_be_brought_back(strip: FakeStrip) -> None:

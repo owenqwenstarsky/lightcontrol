@@ -228,6 +228,12 @@ def _meteor_storm(count: int) -> tuple[LayeredLayerSpec, ...]:
     return _recolored(shower_layers(count)[0], ice, violet, gold)
 
 
+def _red_meteor_storm(count: int) -> tuple[LayeredLayerSpec, ...]:
+    """Meteor Storm in shades of red: only the colours differ."""
+    scarlet, crimson, ember = ((255, 0, 0), (255, 80, 60)), ((190, 0, 20), (255, 0, 45)), ((255, 40, 0), (140, 0, 0))
+    return _recolored(_meteor_storm(count), scarlet, crimson, ember)
+
+
 def _supernova(count: int) -> tuple[LayeredLayerSpec, ...]:
     _, _, outward = bloom_layers(count)
     hot, cold = ((255, 120, 0), (255, 220, 120)), ((120, 0, 255), (0, 120, 255))
@@ -247,6 +253,7 @@ def _embers(count: int) -> tuple[LayeredLayerSpec, ...]:
 type _Stack = Callable[[int], tuple[LayeredLayerSpec, ...]]
 _LAYERED: dict[str, tuple[str, _Stack]] = {
     "Meteor Storm": ("Ice, violet and gold meteors, each on its own path", _meteor_storm),
+    "Red Meteor Storm": ("Scarlet, crimson and ember meteors, each on its own path", _red_meteor_storm),
     "Supernova": ("Colour bursting out over glittering dust", _supernova),
     "Stacker": ("Blocks that fly in and pile up", _stacker),
     "Embers": ("Coals that glow and die away at random", _embers),
