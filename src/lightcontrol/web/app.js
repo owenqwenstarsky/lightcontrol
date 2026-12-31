@@ -935,6 +935,13 @@ let beat = null;
 let drawSongs = null; // redraws the song list, while a light's page shows one
 let beatRequests = 0; // to tell when an answer is older than the last tap
 
+// An answer the server gave before the last change would move the slider back, so those on their way are ignored.
+const volumeSender = new Sender(() => beatRequests++, (error) => {
+  beatRequests++;
+  toast(error.message);
+  pollBeat(); // to show the volume it still has
+});
+
 function songsTab(address) {
   const saved = memory.get("beat", {});
   const options = { bright: saved.bright ?? 100, dim: saved.dim ?? 10, delay: saved.delay ?? 0, color: saved.color ?? null, flash_limit: true };
@@ -942,6 +949,11 @@ function songsTab(address) {
 
   const list = h("ul", { class: "songs" });
   const note = h("p", { class: "quiet" });
+  const volume = slider({ label: "Volume", min: 0, max: 100, value: 100, format: (n) => (n === 0 ? "Muted" : `${n}%`), onchange: (n) => {
+    beat.volume = n;
+    volumeSender.push("volume", "/beat/volume", { volume: n });
+  } });
+  volume.input.disabled = true; // until the server has said what it is
   const colors = swatches((hex) => {
     options.color = hex;
     colors.set(hex);
@@ -988,11 +1000,13 @@ function songsTab(address) {
     note.textContent = beat.problem ? capital(beat.problem)
       : beat.songs.length ? "Plays on the computer, not on this device. With the colour on Current, a running pattern keeps going and pulses to the beat."
       : "No songs yet. Put MP3, WAV, FLAC or OGG files in the songs folder on the computer.";
+    volume.set(beat.volume);
+    volume.input.disabled = Boolean(beat.problem);
     const busy = beat.phase === "starting" || beat.phase === "stopping";
     list.replaceChildren(...rows(songFolders(beat.problem ? [] : beat.songs), busy));
   };
   drawSongs();
-  return h("div", { class: "stack" }, note, list, h("div", {}, h("h2", {}, "Colour"), colors.el),
+  return h("div", { class: "stack" }, note, volume.el, list, h("div", {}, h("h2", {}, "Colour"), colors.el),
     h("details", {}, h("summary", {}, "Pulse settings"), h("div", { class: "stack" }, bright.el, dim.el, delay.el,
       h("label", { class: "check" }, fast, "Allow more than three flashes a second"), warning)));
 }
@@ -1013,8 +1027,8 @@ async function beatRequest(path, body) {
 
 function setBeat(next) {
   const before = beat;
-  beat = next;
-  if (JSON.stringify(before) !== JSON.stringify(next)) showBeat();
+  beat = volumeSender.busy ? { ...next, volume: before.volume } : next; // the server has yet to hear of the newest volume
+  if (JSON.stringify(before) !== JSON.stringify(beat)) showBeat();
   if (before && before.phase !== "idle" && next.phase === "idle") {
     if (next.error) toast(capital(next.error));
     page.wake(); // the light is back to how it was

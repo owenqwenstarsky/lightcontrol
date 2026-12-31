@@ -20,10 +20,12 @@ import math
 import signal
 import statistics
 import sys
+import threading
 import time
 import urllib.parse
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
+from functools import partial
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
@@ -238,12 +240,21 @@ def find_beats(samples: Any, rate: int) -> list[float]:
     return [max(0.0, float(beat) - DETECTED_LATE) for beat in beats]
 
 
+def gain(volume: int) -> float:
+    """What to multiply samples by. Squared, as ears would hear most of a plain one's change near the quiet end."""
+    return (volume / 100) ** 2
+
+
 class Player:
     """Plays samples and knows which moment is being heard, however long the speakers' buffer is."""
 
-    def __init__(self, samples: Any, rate: int) -> None:
+    def __init__(self, samples: Any, rate: int, volume: int = 100) -> None:
+        import numpy
         import sounddevice
 
+        self.volume = volume  # in percent; can be changed while playing
+        self._gain = gain(volume)  # what the last samples were played at
+        self._ramp = numpy.linspace
         self._stop = sounddevice.CallbackStop
         self._samples, self._rate, self._next = samples, rate, 0
         self._heard: tuple[float, int] | None = None  # a time on the stream's clock, and the frame heard then
@@ -256,7 +267,9 @@ class Player:
 
     def _fill(self, out: Any, frames: int, times: Any, _status: Any) -> None:
         chunk = self._samples[self._next : self._next + frames]
-        out[: len(chunk)] = chunk
+        before, self._gain = self._gain, gain(self.volume)
+        # Move to a new volume gradually, as a sudden step clicks.
+        out[: len(chunk)] = chunk * self._ramp(before, self._gain, len(chunk), dtype="float32")[:, None]
         out[len(chunk) :] = 0
         self._heard = (times.outputBufferDacTime, self._next)
         self._next += frames
@@ -280,9 +293,15 @@ class Player:
         return self._stream.active
 
 
-def percent(text: str) -> int:
-    if not text.isdecimal() or not 1 <= int(text) <= 100:
-        raise argparse.ArgumentTypeError("must be a whole number from 1 to 100")
+def follow_volume(player: Player, lines: Iterable[bytes]) -> None:
+    """Set the volume to each line as it comes."""
+    for line in lines:
+        player.volume = int(line)
+
+
+def percent(text: str, lowest: int = 1) -> int:
+    if not text.isdecimal() or not lowest <= int(text) <= 100:
+        raise argparse.ArgumentTypeError(f"must be a whole number from {lowest} to 100")
     return int(text)
 
 
@@ -295,6 +314,14 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--dim", type=percent, default=10, help="brightness between beats (default 10)")
     parser.add_argument(
         "--delay", type=int, default=0, metavar="MS", help="show the light this much later, or earlier if negative"
+    )
+    parser.add_argument(
+        "--volume", type=partial(percent, lowest=0), default=100, help="how loud the song is, from 0 (default 100)"
+    )
+    parser.add_argument(
+        "--volume-from-stdin",
+        action="store_true",
+        help="also change the volume while playing, to each number written to standard input on a line of its own",
     )
     parser.add_argument(
         "--no-flash-limit",
@@ -331,7 +358,11 @@ def run(args: argparse.Namespace) -> None:
         beats = thin(find_beats(samples, rate), min_gap)
         if not beats:
             raise Problem(f"could not find a beat in {args.song.name}")
-        player = Player(samples, rate)
+        player = Player(samples, rate, args.volume)
+        if args.volume_from_stdin:
+            # Unbuffered, because Python can crash on exit while a thread is waiting for the buffered `sys.stdin`.
+            lines = open(0, "rb", buffering=0, closefd=False)  # noqa: SIM115
+            threading.Thread(target=follow_volume, args=(player, lines), daemon=True).start()
         api.request("POST", light, {"brightness": args.dim})  # also reconnects the light, so the first beat is on time
         print(f"Playing {args.song.name}. Ctrl+C stops.")
         with player:

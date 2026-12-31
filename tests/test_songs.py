@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import shutil
 import signal
 import subprocess
@@ -24,6 +25,7 @@ class FakeScript:
     def __init__(self, pid: int) -> None:
         self.pid = pid
         self.stdout = asyncio.StreamReader()
+        self.stdin = io.BytesIO()
         self.signals: list[int] = []
         self._code: asyncio.Future[int] = asyncio.get_running_loop().create_future()
 
@@ -139,6 +141,53 @@ def test_the_web_app_sorts_songs_into_folders() -> None:
 async def test_the_flash_limit_is_on_unless_turned_off(api, scripts) -> None:
     await api.post("/beat", json={**START, "flash_limit": False})
     assert "--no-flash-limit" in scripts[0].command
+
+
+async def test_the_volume_changes_while_a_song_plays_and_stays_for_the_next(api, scripts) -> None:
+    def started_at(script: FakeScript) -> int:
+        args = beat.arguments(script.command[script.command.index("--script") + 2 :])
+        assert args.volume_from_stdin
+        return args.volume
+
+    async def set_volume(volume: int) -> None:
+        assert (await api.post("/beat/volume", json={"volume": volume})).status_code == 204
+        assert (await api.get("/beat")).json()["volume"] == volume
+
+    assert (await api.get("/beat")).json()["volume"] == 100
+    await set_volume(60)  # with nothing playing
+    await api.post("/beat", json=START)
+    assert started_at(scripts[0]) == 60
+    await set_volume(50)  # while finding the beat
+    await scripts[0].say("Playing b.mp3. Ctrl+C stops.")
+    await set_volume(0)
+    heard = scripts[0].stdin.getvalue()
+    assert heard.splitlines() == [b"60", b"50", b"0"]
+    await scripts[0].exit(0)
+    await set_volume(30)
+    assert scripts[0].stdin.getvalue() == heard
+    await api.post("/beat", json=START)
+    assert started_at(scripts[1]) == 30
+
+
+async def test_a_volume_set_while_the_script_starts_is_not_lost(scripts, tmp_path, monkeypatch) -> None:
+    (tmp_path / "b.mp3").touch()
+    player = songs.SongPlayer(tmp_path)
+    start = songs.asyncio.create_subprocess_exec
+
+    async def slow_start(*command: str, **options: object) -> FakeScript:
+        player.set_volume(20)
+        return await start(*command, **options)
+
+    monkeypatch.setattr(songs.asyncio, "create_subprocess_exec", slow_start)
+    await player.play("b.mp3", ADDRESS, "http://test", [])
+    assert scripts[0].stdin.getvalue() == b"20\n"
+    await player.stop()
+
+
+@pytest.mark.parametrize("body", [{"volume": -1}, {"volume": 101}, {"volume": 1.5}, {"volume": None}, {}])
+async def test_impossible_volumes_change_nothing(api, body: dict) -> None:
+    assert (await api.post("/beat/volume", json=body)).status_code == 422
+    assert (await api.get("/beat")).json()["volume"] == 100
 
 
 async def test_stopping_and_replacing_a_song(api, scripts) -> None:
