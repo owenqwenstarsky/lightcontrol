@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["librosa>=1.0", "numpy>=2", "sounddevice>=0.5", "soundfile>=0.13"]
+# dependencies = ["numpy>=2", "sounddevice>=0.5", "soundfile>=0.13", "soxr>=1.0"]
 # ///
 """Play a song and pulse a light to its beat: bright on each beat, then dimming until the next.
 
@@ -33,8 +33,17 @@ SAFE_GAP = 1 / 3
 FASTEST_GAP = 0.25  # any closer and the light has no time to dim between flashes
 KEEP_ALIVE = 2.0  # the light disconnects after about three idle seconds, and takes two more to reconnect
 LATE = 0.1  # a flash later than this looks off the beat, so skip it
-DETECTED_LATE = 0.03  # librosa places drum hits about this long after they start
+DETECTED_LATE = 0.03  # `track` places drum hits about this long after they start
 FIRST_TRIP = 0.12  # seconds a command is expected to take, until some have been timed
+
+# How finding the beat looks at a song: in overlapping windows of samples, each a frame later than the one before.
+RATE = 22050  # samples a second, plenty for hearing drums
+WINDOW = 2048
+HOP = 512
+FRAME_RATE = RATE / HOP
+BANDS = 128  # of pitch
+TEMPO_FRAMES = int(8 * FRAME_RATE)  # the tempo is judged from eight seconds at a time
+CHUNK = 128  # frames to work on at once, few enough to stay in a small processor's cache
 
 type Request = tuple[str, dict[str, Any] | None]  # a path below /lights/{light}, and a body
 
@@ -231,11 +240,120 @@ def load(path: Path) -> tuple[Any, int]:
 
 def find_beats(samples: Any, rate: int) -> list[float]:
     """When each beat falls, in seconds."""
-    import librosa
+    import numpy as np
+    import soxr
 
-    mono = librosa.resample(samples.mean(axis=1), orig_sr=rate, target_sr=22050)
-    _tempo, beats = librosa.beat.beat_track(y=mono, sr=22050, units="time")
-    return [max(0.0, float(beat) - DETECTED_LATE) for beat in beats]
+    mono = samples @ np.full(samples.shape[1], 1 / samples.shape[1], np.float32)
+    strength = onsets(soxr.resample(mono, rate, RATE))
+    if not strength.any():
+        return []
+    return [max(0.0, float(frame) / FRAME_RATE - DETECTED_LATE) for frame in track(strength, beat_length(strength))]
+
+
+# Finding the beat. This does what librosa's `beat_track` does, which follows Ellis, "Beat Tracking by Dynamic
+# Programming" (2007). librosa itself compiles code each time it starts, which takes a Raspberry Pi far longer than the
+# work does.
+
+
+def mel_filters() -> Any:
+    """How much each frequency of a window counts towards each band, as frequencies by bands."""
+    import numpy as np
+
+    # Bands are evenly spaced up to 1000 Hz, and from there each is a fixed ratio above the last.
+    step, corner, ratio = 200 / 3, 15.0, math.log(6.4) / 27
+    top = corner + math.log(RATE / 2 / 1000) / ratio
+    mels = np.linspace(0, top, BANDS + 2)
+    edges = np.where(mels < corner, mels * step, 1000 * np.exp((mels - corner) * ratio))
+    low, middle, high = edges[:-2], edges[1:-1], edges[2:]
+    pitches = np.fft.rfftfreq(WINDOW, 1 / RATE)[:, None]
+    triangles = np.minimum((pitches - low) / (middle - low), (high - pitches) / (high - middle))
+    return (np.maximum(0, triangles) * 2 / (high - low)).astype(np.float32)
+
+
+def hann(length: int) -> Any:
+    """A window's shape, which fades it in and out."""
+    import numpy as np
+
+    return np.hanning(length + 1)[:-1].astype(np.float32)
+
+
+def onsets(mono: Any) -> Any:
+    """How strongly sounds start in each frame: the median, over the bands, of how much louder each one got."""
+    import numpy as np
+
+    windows = np.lib.stride_tricks.sliding_window_view(np.pad(mono, WINDOW // 2), WINDOW)[::HOP]
+    shape, filters = hann(WINDOW), mel_filters()
+    loudness = np.empty((len(windows), BANDS), np.float32)
+    for at in range(0, len(windows), CHUNK):
+        spectrum = np.fft.rfft(windows[at : at + CHUNK] * shape)
+        loudness[at : at + CHUNK] = (spectrum.real**2 + spectrum.imag**2) @ filters
+    loudness = 10 * np.log10(np.maximum(loudness, 1e-10))
+    np.maximum(loudness, loudness.max() - 80, out=loudness)
+    rises = np.median(np.maximum(0, np.diff(loudness, axis=0)), axis=1)
+    # A window hears a sound before it is centred on it, so move them later by half a window.
+    return np.pad(rises, (1 + WINDOW // 2 // HOP, 0))[: len(windows)]
+
+
+def beat_length(strength: Any) -> int:
+    """How many frames there usually are from one beat to the next."""
+    import numpy as np
+
+    padded = np.pad(strength, TEMPO_FRAMES // 2, mode="linear_ramp")
+    windows = np.lib.stride_tricks.sliding_window_view(padded, TEMPO_FRAMES)[: len(strength)]
+    shape = hann(TEMPO_FRAMES)
+    size = 720  # at least twice the window, so that its end does not meet its start, and quick to transform
+    power = np.zeros(size // 2 + 1)
+    for at in range(0, len(windows), CHUNK):
+        chunk = windows[at : at + CHUNK] * shape
+        energy = np.square(chunk).sum(axis=1, keepdims=True)
+        spectrum = np.fft.rfft(chunk, size)
+        # Loud stretches count no more than quiet ones.
+        power += ((spectrum.real**2 + spectrum.imag**2) / np.where(energy > 0, energy, 1)).sum(axis=0)
+    # How alike the song is to itself, this many frames later.
+    alike = np.fft.irfft(power / len(windows), size)[1:TEMPO_FRAMES]
+    tempos = 60 * FRAME_RATE / np.arange(1, TEMPO_FRAMES)
+    score = np.log1p(1e6 * np.maximum(0, alike)) - 0.5 * np.log2(tempos / 120) ** 2  # tempos near 120 are likelier
+    score[tempos >= 320] = -np.inf
+    return int(np.argmax(score)) + 1
+
+
+def track(strength: Any, length: int) -> Any:
+    """The frames of the beats: the path through the song that best meets strong onsets while keeping an even pace."""
+    import numpy as np
+
+    near = np.exp(-0.5 * (np.arange(-length, length + 1) * 32 / length) ** 2)
+    score = np.convolve(strength / strength.std(ddof=1), near)[length:-length]
+
+    # The best total for a path that ends in each frame, and the beat before it on that path. A beat follows the last by
+    # half to two lengths, so half a length of frames at a time depend only on totals that are already known.
+    gaps = np.arange(round(length / 2), 2 * length + 1)
+    uneven = 100 * np.log(gaps / length) ** 2
+    start = 2 * length  # totals begin here, after enough impossible ones for the first frames to look back on
+    totals = np.full(start + len(score), -np.inf)
+    previous = np.empty(len(score), int)
+    for at in range(0, len(score), int(gaps[0])):
+        frames = np.arange(at, min(at + int(gaps[0]), len(score)))
+        choices = totals[start + frames[:, None] - gaps] - uneven
+        best = choices.argmax(axis=1)
+        total = choices[np.arange(len(frames)), best]
+        found = total > -np.inf
+        totals[start + frames] = score[frames] + np.where(found, total, 0)
+        previous[frames] = np.where(found, frames - gaps[best], -1)
+    totals = totals[start:]
+    previous[: np.argmax(score >= 0.01 * score.max())] = -1  # nothing comes before the first sound
+
+    # Go back from the last peak that is not far below the others.
+    peaks = np.flatnonzero((totals > np.append(np.inf, totals[:-1])) & (totals >= np.append(totals[1:], -np.inf)))
+    good = peaks[totals[peaks] >= 0.5 * np.median(totals[peaks])] if len(peaks) else peaks
+    path = [int(good[-1]) if len(good) else len(totals) - 1]
+    while previous[path[-1]] >= 0:
+        path.append(int(previous[path[-1]]))
+    beats = np.array(path[::-1])
+
+    # Leave out beats in the quiet before the song starts and after it ends.
+    usual = np.convolve(score[beats], np.hanning(5), "same")
+    loud = np.flatnonzero(score > 0.5 * np.sqrt(np.mean(usual**2)))
+    return beats[(beats >= loud[0]) & (beats <= loud[-1])] if len(loud) else beats[:0]
 
 
 class Player:
