@@ -90,6 +90,10 @@ class BeatStart(_Body):
     flash_limit: bool = True  # at most three flashes a second; faster can trigger seizures in some people
 
 
+class VolumeChange(_Body):
+    volume: int = Field(ge=0, le=100)
+
+
 class Beat(BaseModel):
     songs: list[str]  # paths from the songs folder, such as "Party/song.mp3"
     problem: str | None  # why songs cannot be played on this computer, if they cannot
@@ -97,6 +101,7 @@ class Beat(BaseModel):
     song: str | None
     light: str | None
     error: str | None  # why the last song failed, if it did
+    volume: int  # in percent, for this song and the next ones
 
 
 class NearbyLight(BaseModel):
@@ -377,6 +382,7 @@ def create_app(
             song=now.song,
             light=now.light,
             error=now.error,
+            volume=player.volume,
         )
 
     @app.get("/beat")
@@ -398,6 +404,12 @@ def create_app(
         host, port = request.scope["server"]  # the address this request arrived at
         await player.play(body.song, each.address, f"http://{f'[{host}]' if ':' in host else host}:{port}", options)
         return await beat_now()
+
+    @app.post("/beat/volume", status_code=204)
+    async def volume(body: VolumeChange) -> None:
+        """Change how loud songs are: the one playing, at once, and the next ones. It leaves the computer's own volume
+        alone."""
+        player.set_volume(body.volume)
 
     @app.post("/beat/stop")
     async def stop() -> Beat:

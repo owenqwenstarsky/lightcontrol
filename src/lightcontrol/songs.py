@@ -36,6 +36,7 @@ class SongPlayer:
     def __init__(self, folder: Path) -> None:
         self.folder = folder
         self.now = Playing()
+        self.volume = 100  # in percent, for this song and the next ones
         self._process: asyncio.subprocess.Process | None = None
         self._following: asyncio.Task[None] | None = None
         self._changing = asyncio.Lock()
@@ -71,9 +72,10 @@ class SongPlayer:
         async with self._changing:
             await self._halt()
             path = str((self.folder / song).resolve())
+            options = [*options, "--volume", str(self.volume), "--volume-from-stdin"]
             process = await asyncio.create_subprocess_exec(
                 *("uv", "run", "--quiet", "--script", str(_SCRIPT), path, "--light", light, "--url", url, *options),
-                stdin=asyncio.subprocess.DEVNULL,
+                stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 env={**os.environ, "PYTHONUNBUFFERED": "1"},
@@ -82,6 +84,14 @@ class SongPlayer:
             self._process = process
             self.now = Playing("starting", song, light)
             self._following = asyncio.create_task(self._follow(process))
+            self.set_volume(self.volume)  # it may have changed while the script was being started
+
+    def set_volume(self, volume: int) -> None:
+        """Change how loud songs are, including the one playing."""
+        self.volume = volume
+        if self._process is not None and self.now.phase in ("starting", "playing"):
+            assert self._process.stdin is not None
+            self._process.stdin.write(b"%d\n" % volume)  # which does nothing if the script has just exited
 
     async def stop(self) -> None:
         async with self._changing:
