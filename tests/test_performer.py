@@ -357,6 +357,16 @@ async def test_a_page_that_edits_leads_the_lights(api, strips) -> None:
     assert set(shown(strip)) == {"#ff7f00"}
 
 
+@pytest.mark.parametrize("light", [None, ADDRESS])
+async def test_a_song_on_the_computer_ends_the_preview(api, scripts: list[FakeScript], strips, light) -> None:  # noqa: F811
+    await save(api, every([0, 2000, RED, None]))
+    await api.post("/show/preview", json={**SONG, "position": 5, "playing": False})
+    await until(lambda: strips[ADDRESS].on and set(shown(strips[ADDRESS])) == {RED})
+    assert (await api.post("/beat", json={**SONG, "light": light})).status_code == 200
+    assert not strips[ADDRESS].on, "the light is back to how it was before the song starts"
+    assert len(scripts) == 1
+
+
 async def test_a_page_that_disappears_lets_go_of_the_lights(api, strips) -> None:
     await save(api, every([0, 2000, RED, None]))
     body = {**SONG, "position": 5, "playing": False}

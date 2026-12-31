@@ -117,12 +117,13 @@ The **Songs** tab plays music on this computer while the light pulses to the bea
 files in `songs` in the folder you start the server from; `--songs FOLDER` uses another. Folders inside it show as folders
 you click to open. **Volume** sets how loud songs are, also while one plays, and leaves the computer's own volume alone.
 It is back at 100% when the server restarts. Links to folders, and anything whose name starts with a dot, are left out.
-It needs [uv](https://docs.astral.sh/uv/). Stop the song before the server, or the light keeps the song's colour and
-brightness. To choose what lights do at each moment of a song, see [timed songs](#timed-songs).
+Turn off **Pulse the light to the beat** to only play the music and leave the light as it is. To choose what lights do at
+each moment of a song, see [timed songs](#timed-songs). Songs need [uv](https://docs.astral.sh/uv/). Stop one that
+changes a light before the server, or the light keeps the song's colour and brightness.
 
 **There is no authentication.** With `--host 0.0.0.0`, everyone on your network can control your lights, play and
-download your songs, and change their timed shows, so use it only on a network you trust, and do not expose it to the internet. Without it, only this computer can
-connect.
+download your songs, and change their timed shows, so use it only on a network you trust, and do not expose it to the
+internet. Without it, only this computer can connect.
 
 ## REST API
 
@@ -152,7 +153,7 @@ curl -X POST localhost:8000/lights/H617A -H 'Content-Type: application/json' -d 
 | `POST /lights/{light}/live/stop` | end those, and put the light back to how it was |
 | `POST /lights/{light}/parts/{part}` | `on` |
 | `GET /beat` | the songs there are, such as `Party/song.mp3`, what is playing and the volume |
-| `POST /beat` | play a `song` on a `light`, with `color`, `bright`, `dim`, `delay` and `flash_limit` |
+| `POST /beat` | play a `song`; with a `light`, pulse it to the beat, with `color`, `bright`, `dim`, `delay` and `flash_limit` |
 | `POST /beat/volume` | `volume`, from 0 to 100, for the song playing and the next ones; the reply is empty |
 | `POST /beat/stop` | stop, and put the lights back to how they were |
 | `GET /show?song=…` | a song's timed show, and which parts of it may not turn out as painted |
@@ -170,7 +171,7 @@ As with the web app, there is no authentication, and only this computer can conn
 ## Patterns
 
 Many strips can show a different colour on every light, which is finer than their segments: an H617E has 30 lights in 15
-segments. `set_pattern` starts one of 19 ready-made patterns, such as Nebula, Comet Race, Double Helix, Stained Glass and
+segments. `set_pattern` starts one of 20 ready-made patterns, such as Nebula, Comet Race, Double Helix, Stained Glass and
 Meteor Storm. "Surprise" makes up a new one, named with a number that brings it back. `paint` draws your own.
 
 ```python
@@ -258,6 +259,8 @@ press Ctrl+C. Leave the colour out to keep the light's own. `--bright 80 --dim 3
 shows the light 150 ms later, for speakers that lag. `--volume 40` plays the song more quietly. It never flashes more
 than three times a second, so fast songs pulse on every other beat. `--no-flash-limit` lifts that after a warning:
 faster flashing can trigger seizures in people with photosensitive epilepsy.
+
+`--no-light` only plays the song and leaves every light alone. It works without `lightcontrol serve`.
 
 ## Supported models
 
